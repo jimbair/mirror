@@ -72,6 +72,7 @@ group related files so a release change does not produce one alert per ISO.
 | `MISSING:<glob>` | No local artifacts matched the distro's expected glob. |
 | `MALFORMED:<source>` | Upstream metadata is unusable or incomplete. |
 | `DOWN:<domain>` | Fetch failures reached three consecutive attempts for that source; details follow. |
+| `DOWN:Ubuntu-EOL (ubuntu.com)` | The support-schedule fetch failed or was served from an expired upstream cache, and the cached schedule is missing or at least 72 hours old. Fires on the first such failure. |
 | `UNSAFE:<name>` | An upstream name resolves outside the download directory. |
 | `EXCEPTION:<checker>` | A checker encountered an unexpected exception. |
 | `ERROR:...` | A local prerequisite or state operation failed. |
@@ -91,6 +92,9 @@ history while fresh dates continue to update. Losing or shortening an
 unexpired tier, or receiving an incomplete table, alerts and retains the
 previous cache. Genuine upstream support reductions also require review
 instead of silently making an active release eligible for cleanup.
+A schedule response that ubuntu.com's cache marks `X-Cache-Status: STALE` or
+`UPDATING` counts as a failed fetch, not a changed page. Failed schedule
+fetches use the cache silently while it is under 72 hours old.
 
 ## Updating the checker
 

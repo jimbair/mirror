@@ -83,6 +83,12 @@ class FetchLimitError(ValueError):
     """A response exceeded the encoded or decompressed body size limit."""
 
 
+class StaleResponseError(ValueError):
+    """An upstream cache answered from an expired entry, for a source
+    whose checker treats an old copy as an outage (see
+    Checker._STALE_IS_FAILURE_NAMES)."""
+
+
 def _parse_transmission_names(output: str) -> frozenset[str]:
     """Validate a complete RPC inventory and retain exact torrent names."""
     reply = json.loads(output)
@@ -420,6 +426,17 @@ class Checker(ABC):
     _READ_CHUNK = 64 * 1024
     # A source with its own freshness policy can defer generic DOWN alerts.
     _DEFERRED_FAILURE_NAMES: frozenset[str] = frozenset()
+    # Sources whose fetch fails, rather than succeeds, when an upstream
+    # cache says it answered from an expired entry. Opt-in per counter
+    # name: most checkers can't tell an old copy from a current one and
+    # are better served by the page than by an outage.
+    _STALE_IS_FAILURE_NAMES: frozenset[str] = frozenset()
+    # nginx $upstream_cache_status values meaning the body came from an
+    # expired entry: STALE (origin unreachable or erroring, served under
+    # proxy_cache_use_stale) and UPDATING (served while another request
+    # refreshes the entry). REVALIDATED means the origin confirmed the
+    # copy, so it counts as fresh.
+    _STALE_CACHE_STATUSES = frozenset({'STALE', 'UPDATING'})
 
     def __init__(self, iso_dir: Path, known_torrents: frozenset[str],
                  failures: FailureTracker,
@@ -435,9 +452,6 @@ class Checker(ABC):
         self._display = display
         self._name = self.__class__.__name__
         self._last_failure_reason: str | None = None
-        # True when the last fetch's server said it answered from an expired
-        # cache entry (X-Cache-Status: STALE). Only callers that care read it.
-        self._stale_response: bool = False
 
     def _debug(self, msg: str) -> None:
         if self._display:
@@ -463,10 +477,17 @@ class Checker(ABC):
                 # pages to non-browser agents
                 headers={'Accept-Encoding': 'gzip, deflate', 'User-Agent': 'curl/8.5.0'},
             )
-            self._stale_response = False
             with urllib.request.urlopen(req, timeout=self._FETCH_TIMEOUT) as resp:
-                self._stale_response = ('stale' in
-                                        resp.headers.get('X-Cache-Status', '').lower())
+                if name in self._STALE_IS_FAILURE_NAMES:
+                    stale = self._stale_cache_status(resp.headers)
+                    if stale is not None:
+                        # Fail here, before the body is read, so the
+                        # outage is counted like any other: a stale copy
+                        # must not clear a running failure streak or
+                        # show "fetch ok" under --verbose.
+                        raise StaleResponseError(
+                            f'served from an expired cache entry '
+                            f'(X-Cache-Status: {stale})')
                 raw = self._read_body(resp, deadline)
                 encoding = resp.headers.get_content_charset('utf-8')
                 ce = resp.headers.get('Content-Encoding', '').strip().lower()
@@ -507,11 +528,32 @@ class Checker(ABC):
         # gzip/deflate" body, LookupError from a garbage charset name in the
         # Content-Type header, and http.client.HTTPException (e.g.
         # IncompleteRead) from a connection that drops mid-response.
+        # StaleResponseError is raised above only for opted-in sources.
         except (urllib.error.URLError, OSError, zlib.error, EOFError, FetchLimitError,
-                LookupError, http.client.HTTPException) as e:
+                StaleResponseError, LookupError, http.client.HTTPException) as e:
             self._page = ''
             self._record_failure(name, domain, self._describe_fetch_error(e))
             return False
+
+    @classmethod
+    def _stale_cache_status(cls, headers) -> str | None:
+        """The X-Cache-Status entry marking an expired-cache answer, or None.
+
+        Canonical's content cache writes "$upstream_cache_status from
+        <host>" (e.g. "STALE from content-cache-il3/1"), so only the
+        first word is a status; matching "stale" anywhere would also
+        discard a fresh page from a host whose name happens to contain
+        it. Layered caches can each add the header, as separate lines or
+        folded into one comma-separated value, and an inner cache's
+        STALE survives behind an outer HIT -- so check every entry, not
+        just the first header returned by headers.get().
+        """
+        for value in headers.get_all('X-Cache-Status') or ():
+            for entry in str(value).split(','):
+                words = entry.split()
+                if words and words[0].upper() in cls._STALE_CACHE_STATUSES:
+                    return ' '.join(words)
+        return None
 
     def _check_deadline(self, deadline: float) -> None:
         if time.monotonic() >= deadline:
@@ -1436,7 +1478,14 @@ class UbuntuChecker(Checker):
                                   parseable version
       MALFORMED:Ubuntu-EOL     - support-schedule page returned no usable dates
                                   (a response the server marks X-Cache-Status:
-                                  STALE is treated as an outage, not this)
+                                  STALE or UPDATING is treated as an outage,
+                                  not this)
+      DOWN:Ubuntu-EOL (ubuntu.com) - the schedule fetch failed (or was
+                                  served from an expired cache) and the
+                                  cached schedule is missing, 72h+ old, or
+                                  dated in the future; keyed on cache age
+                                  rather than FAIL_THRESHOLD, so it can fire
+                                  on the first failure
     """
 
     _VERSION_RE = re.compile(r'(\d+\.\d+(?:\.\d+)*)')
@@ -1473,7 +1522,20 @@ class UbuntuChecker(Checker):
     # real one.
     _eol_cache_path: Path = UBUNTU_EOL_CACHE_FILE
     _EOL_CACHE_MAX_AGE = 72 * 60 * 60
+    # How far a cache's mtime may sit in the future before it counts as
+    # unknown rather than fresh: enough for filesystem timestamp rounding,
+    # far short of the 72h window a clock that ran ahead could steal.
+    _EOL_CACHE_CLOCK_SKEW = 5 * 60
     _DEFERRED_FAILURE_NAMES = frozenset({'Ubuntu-EOL'})
+    # ubuntu.com's content cache sometimes answers the schedule page from
+    # an expired entry (observed 2026-11-24: X-Cache-Status: STALE from
+    # content-cache-il3/1, Last-Modified 2026-08-25, a copy that predates
+    # the 26.10 row). That is an old page, not a changed one: fetch()
+    # treats it as an unavailable upstream so the cached schedule stands
+    # in and MALFORMED stays reserved for a page that really changed. A
+    # stale copy can't seed an empty cache either. The tracker fetch
+    # (torrent.ubuntu.com) keeps its old behavior.
+    _STALE_IS_FAILURE_NAMES = frozenset({'Ubuntu-EOL'})
 
     def _version_of(self, filename: str) -> str | None:
         m = self._VERSION_RE.search(filename)
@@ -1528,14 +1590,17 @@ class UbuntuChecker(Checker):
             ends[line] = ym
 
     def _eol_lines(
-        self, now: tuple[int, int] | None = None
+        self, now: tuple[int, int] | None = None,
+        now_ts: float | None = None,
     ) -> set[str] | None:
         """Release lines (X.Y) whose Canonical support has ended per
         _EOL_MODE, parsed off the support-schedule page.
 
         now is an injectable (year, month) clock, defaulting to the real
         current month. Tests pin it so date-sensitive assertions don't
-        rot as fixture expirations pass on the real calendar.
+        rot as fixture expirations pass on the real calendar. now_ts is
+        the matching Unix-timestamp clock for the 72-hour cache-age
+        rule (see _eol_cache_age), defaulting to time.time().
 
         The live page is parsed fresh every run and the parsed dates
         are cached on disk as a side effect (_eol_cache_save); if the
@@ -1559,19 +1624,12 @@ class UbuntuChecker(Checker):
             now = (today.year, today.month)
         data: ScheduleData | None = None
         cached = self._eol_cache_load()
+        # A response marked STALE or UPDATING by ubuntu.com's content cache
+        # comes back as a failed fetch (_STALE_IS_FAILURE_NAMES), so the
+        # else-branch below alerts DOWN only if the cache is missing or
+        # over 72 hours old.
         fetched = self.fetch('https://ubuntu.com/project/docs/release-team/'
                              'list-of-releases/', 'Ubuntu-EOL')
-        if fetched and self._stale_response:
-            # ubuntu.com's content cache sometimes answers from an expired
-            # entry (observed 2026-11-24: X-Cache-Status: STALE from
-            # content-cache-il3/1, Last-Modified 2026-08-25, a copy that
-            # predates the 26.10 row). That is an old page, not a changed
-            # one: treat it as an unavailable upstream so the cached
-            # schedule stands in and MALFORMED stays reserved for a page
-            # that really changed. The branch below alerts DOWN if the
-            # cache is missing or over 72 hours old.
-            fetched = False
-            self._last_failure_reason = 'served stale by ubuntu.com content cache'
         if fetched:
             data = self._parse_schedule()
             if data is not None and cached is not None:
@@ -1613,11 +1671,13 @@ class UbuntuChecker(Checker):
             # An HTTP failure is different from malformed HTML. Continue
             # trying upstream on every run, but alert only when the last
             # valid cache is missing or at least 72 hours old.
-            age = self._eol_cache_age() if cached is not None else None
+            age = self._eol_cache_age(now_ts) if cached is not None else None
             if cached is None:
                 freshness = 'no usable cached schedule'
             elif age is None:
                 freshness = 'cache age unavailable'
+            elif age < 0:
+                freshness = 'cached schedule is dated in the future'
             elif age >= self._EOL_CACHE_MAX_AGE:
                 freshness = f'cached schedule is {age / 3600:.1f}h old (72h limit)'
             else:
@@ -1802,12 +1862,28 @@ class UbuntuChecker(Checker):
         tmp.write_text(json.dumps(payload, indent=2))
         os.replace(tmp, self._eol_cache_path)
 
-    def _eol_cache_age(self) -> float | None:
-        """Seconds since the last successfully saved valid schedule."""
+    def _eol_cache_age(self, now_ts: float | None = None) -> float | None:
+        """Seconds since the last successfully saved valid schedule, as
+        of now_ts (an injectable Unix timestamp; the real clock when
+        None). None if the cache can't be stat()ed. Negative when its
+        mtime is further in the future than _EOL_CACHE_CLOCK_SKEW.
+        """
+        if now_ts is None:
+            now_ts = time.time()
         try:
-            return max(0.0, time.time() - self._eol_cache_path.stat().st_mtime)
+            age = now_ts - self._eol_cache_path.stat().st_mtime
         except OSError:
             return None
+        # This used to clamp every negative age to 0. A cache saved while
+        # the clock ran days ahead (then corrected by NTP) therefore
+        # looked fresh until real time caught up with its mtime, keeping
+        # schedule outages silent for that long instead of 72 hours.
+        # Forgive only a few minutes of skew; the caller alerts on the
+        # rest, and the next healthy fetch rewrites the file at the
+        # corrected time.
+        if age < 0 and age >= -self._EOL_CACHE_CLOCK_SKEW:
+            return 0.0
+        return age
 
     def _eol_cache_load(self) -> ScheduleData | None:
         """Load the last successfully parsed schedule, or None if the
@@ -2369,6 +2445,11 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
             '  EXCEPTION:<cls> a checker crashed unexpectedly (details follow)\n'
             '  DOWN:<domain>   fetches from that upstream domain keep failing; the\n'
             '                  reason and consecutive-failure count follow\n'
+            '  DOWN:Ubuntu-EOL (ubuntu.com)\n'
+            '                  the support-schedule fetch failed or was served\n'
+            '                  from an expired cache, and the cached schedule\n'
+            '                  is missing, 72h+ old, or future-dated; can fire\n'
+            '                  on the first failure (reason and count follow)\n'
             '  <domain>        that upstream domain returned an empty or error\n'
             '                  response'
         ),

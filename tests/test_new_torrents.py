@@ -68,8 +68,13 @@ def make_checker(cls, iso_dir, known_torrents=(), failures=None, display=None):
     if isinstance(known_torrents, str):
         known_torrents = known_torrents.split()
     checker = cls(iso_dir, frozenset(known_torrents), failures, display)
+    # Both support caches default to the host's ~/.config/new-torrents/.
+    # Redirect them here so a test that forgets can never read or
+    # overwrite real state (Ubuntu's mtime also drives its DOWN alerts).
     if isinstance(checker, nt.MintChecker):
         checker._supported_cache_path = iso_dir / 'mint-supported.json'
+    if isinstance(checker, nt.UbuntuChecker):
+        checker._eol_cache_path = iso_dir / 'ubuntu-eol.json'
     return checker
 
 
@@ -997,6 +1002,59 @@ class TestCheckerBase(unittest.TestCase):
                     self.assertTrue(c.fetch('https://example.com/x', 'svc'))
                 self.assertEqual(c._page, body.decode())
                 self.assertEqual(self.ftrack.count('svc'), 0)
+
+    def test_stale_cache_status_checks_the_first_word_of_every_entry(self):
+        stale = b'X-Cache-Status: STALE from content-cache-il3/1\r\n'
+        cases = [
+            (stale, 'STALE from content-cache-il3/1'),
+            (b'X-Cache-Status: UPDATING from content-cache-il3/1\r\n',
+             'UPDATING from content-cache-il3/1'),
+            (b'X-Cache-Status: stale from node\r\n', 'stale from node'),
+            # Layered caches: an inner STALE behind an outer HIT, both as
+            # separate header lines and folded into one value.
+            (b'X-Cache-Status: HIT from edge\r\n' + stale,
+             'STALE from content-cache-il3/1'),
+            (b'X-Cache-Status: HIT from edge, STALE from inner\r\n',
+             'STALE from inner'),
+            # Fresh answers, including a host whose name contains "stale".
+            (b'X-Cache-Status: HIT from stale-node-1\r\n', None),
+            (b'X-Cache-Status: REVALIDATED from content-cache-il3/1\r\n', None),
+            (b'X-Cache-Status: EXPIRED from content-cache-il3/1\r\n', None),
+            (b'X-Cache-Status: MISS\r\nX-Cache-Status:\r\n', None),
+            (b'', None),
+        ]
+        for headers, expected in cases:
+            with self.subTest(headers=headers):
+                response = http_wire_response(b'', headers + b'Content-Length: 0\r\n')
+                self.assertEqual(nt.Checker._stale_cache_status(response.headers),
+                                 expected)
+
+    def test_fetch_counts_a_stale_answer_as_a_failure_only_when_opted_in(self):
+        body = b'an old copy of the page' + b' ' * 300
+        headers = (f'Content-Length: {len(body)}\r\n'
+                   'X-Cache-Status: STALE from content-cache-il3/1\r\n').encode()
+        c = self._checker()
+        c._STALE_IS_FAILURE_NAMES = frozenset({'svc'})
+        self._prime_failures('svc', 2)
+        self._prime_failures('other', 2)
+        c._page = 'previous response'
+        with patch('urllib.request.urlopen',
+                   return_value=http_wire_response(body, headers)):
+            self.assertFalse(c.fetch('https://example.com/x', 'svc'))
+        self.assertEqual(c._page, '')
+        self.assertEqual(self.ftrack.count('svc'), 3)
+        self.assertEqual(c.updates, {
+            'DOWN:example.com: StaleResponseError: served from an expired '
+            'cache entry (X-Cache-Status: STALE from content-cache-il3/1) '
+            '(3 consecutive failures)'})
+        # Every other source keeps using the page it was given.
+        c.updates.clear()
+        with patch('urllib.request.urlopen',
+                   return_value=http_wire_response(body, headers)):
+            self.assertTrue(c.fetch('https://example.com/x', 'other'))
+        self.assertEqual(c._page, body.decode())
+        self.assertEqual(self.ftrack.count('other'), 0)
+        self.assertEqual(c.updates, set())
 
     def test_body_ok_alerts_on_empty_page(self):
         """body_ok fires when page is empty."""
@@ -2521,6 +2579,107 @@ class TestUbuntuChecker(unittest.TestCase):
         c.check()
         self.assertTrue(any(a.startswith('DOWN:Ubuntu-EOL (ubuntu.com): HTTP 503')
                             and 'no usable cached schedule' in a for a in c.updates))
+
+    # The 2026-11-24 incident shape: ubuntu.com's content cache served a
+    # copy predating a row the healthy cache already holds. Parsed as a
+    # live page it trips the lost-unexpired-tier check.
+    _STALE = b'X-Cache-Status: STALE from content-cache-il3/1\r\n'
+
+    @staticmethod
+    def _old_schedule():
+        return re.sub(r'<tr><td>Ubuntu 26\.04 LTS.*?</tr>', '', UBUNTU_SCHEDULE_PAGE)
+
+    def _wire_eol(self, body, cache_headers=b'', failures=None, now_ts=None):
+        """Run _eol_lines() through the real fetch() and HTTP parser, so
+        the X-Cache-Status handling is exercised rather than mocked."""
+        c = make_checker(nt.UbuntuChecker, self.tmp, failures=failures)
+        raw = body.encode()
+        headers = f'Content-Length: {len(raw)}\r\n'.encode() + cache_headers
+        with patch('urllib.request.urlopen',
+                   return_value=http_wire_response(raw, headers)):
+            eol = c._eol_lines(now=UBUNTU_FROZEN_NOW, now_ts=now_ts)
+        return c, eol
+
+    def test_stale_schedule_copy_is_an_outage_not_a_changed_page(self):
+        self._run(now=UBUNTU_FROZEN_NOW)
+        cache = self.eol_cache.read_bytes()
+        fresh = self.eol_cache.stat().st_mtime + 60
+        # Control: without a stale marker this copy is a real regression.
+        c, _ = self._wire_eol(self._old_schedule(), now_ts=fresh)
+        self.assertEqual(c.updates, {'MALFORMED:Ubuntu-EOL'})
+        for headers in (
+                self._STALE,
+                b'X-Cache-Status: UPDATING from content-cache-il3/1\r\n',
+                b'X-Cache-Status: HIT from edge\r\n' + self._STALE,
+                b'X-Cache-Status: HIT from edge, STALE from content-cache-il3/1\r\n'):
+            with self.subTest(headers=headers):
+                c, eol = self._wire_eol(self._old_schedule(), headers, now_ts=fresh)
+                # A fresh cache stands in silently and keeps its verdict.
+                self.assertEqual(c.updates, set())
+                self.assertIn('12.04', eol)
+                self.assertEqual(c._failures.count('Ubuntu-EOL'), 1)
+                self.assertEqual(self.eol_cache.read_bytes(), cache)
+
+    def test_cache_status_from_a_fresh_answer_is_still_parsed(self):
+        self._run(now=UBUNTU_FROZEN_NOW)
+        fresh = self.eol_cache.stat().st_mtime + 60
+        for headers in (b'X-Cache-Status: HIT from stale-node-1\r\n',
+                        b'X-Cache-Status: REVALIDATED from content-cache-il3/1\r\n'):
+            with self.subTest(headers=headers):
+                c, _ = self._wire_eol(self._old_schedule(), headers, now_ts=fresh)
+                self.assertEqual(c.updates, {'MALFORMED:Ubuntu-EOL'})
+
+    def test_stale_schedule_extends_the_failure_streak(self):
+        """A stale answer counts as one more failure instead of resetting
+        the streak, so the alert carries the real outage length."""
+        self._run(now=UBUNTU_FROZEN_NOW)
+        expired = self.eol_cache.stat().st_mtime + 73 * 3600
+        tracker = nt.FailureTracker(self.tmp / 'failures.json', 3)
+        for _ in range(4):
+            tracker.increment('Ubuntu-EOL')
+        c, eol = self._wire_eol(self._old_schedule(), self._STALE,
+                                failures=tracker, now_ts=expired)
+        self.assertEqual(tracker.count('Ubuntu-EOL'), 5)
+        self.assertEqual(c.updates, {
+            'DOWN:Ubuntu-EOL (ubuntu.com): StaleResponseError: served from '
+            'an expired cache entry (X-Cache-Status: STALE from '
+            'content-cache-il3/1) (5 consecutive failures); cached schedule '
+            'is 73.0h old (72h limit)'})
+        self.assertIn('12.04', eol)
+
+    def test_stale_schedule_cannot_seed_an_empty_cache(self):
+        c, eol = self._wire_eol(UBUNTU_SCHEDULE_PAGE, self._STALE)
+        self.assertIsNone(eol)
+        self.assertFalse(self.eol_cache.exists())
+        self.assertEqual(len(c.updates), 1)
+        self.assertTrue(next(iter(c.updates)).endswith(
+            '(1 consecutive failures); no usable cached schedule'))
+
+    def test_eol_cache_age_uses_the_injected_clock(self):
+        """The 72-hour rule takes now_ts like the EOL dates take now, and a
+        cache dated beyond the skew allowance counts as unusable rather
+        than fresh -- a clock that ran ahead must not mute outages."""
+        self._run(now=UBUNTU_FROZEN_NOW)
+        mtime = self.eol_cache.stat().st_mtime
+        skew = nt.UbuntuChecker._EOL_CACHE_CLOCK_SKEW
+        prefix = 'DOWN:Ubuntu-EOL (ubuntu.com): fetch failed; '
+        cases = [
+            (mtime + 71 * 3600, set()),
+            (mtime + 72 * 3600,
+             {prefix + 'cached schedule is 72.0h old (72h limit)'}),
+            (mtime - skew, set()),
+            (mtime - skew - 1,
+             {prefix + 'cached schedule is dated in the future'}),
+            (mtime - 3 * 86400,
+             {prefix + 'cached schedule is dated in the future'}),
+        ]
+        for now_ts, expected in cases:
+            with self.subTest(offset=now_ts - mtime):
+                c = make_checker(nt.UbuntuChecker, self.tmp)
+                c.fetch = lambda url, name: False
+                eol = c._eol_lines(now=UBUNTU_FROZEN_NOW, now_ts=now_ts)
+                self.assertEqual(c.updates, expected)
+                self.assertIn('12.04', eol)
 
     def test_schedule_fetch_failure_falls_back_to_cache(self):
         """A transient schedule-page outage no longer re-alerts past-EOL

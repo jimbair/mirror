@@ -81,7 +81,14 @@ Keep them (and their comments) intact when refactoring.
 - **Failure thresholding:** a domain is only reported down after
   `FAIL_THRESHOLD` (3) consecutive failures; transient outages are swallowed
   by design. Mint directory counters are per release, so healthy siblings
-  cannot reset a persistent outage. Ubuntu and Mint fall back to validated
+  cannot reset a persistent outage. The Ubuntu support schedule is the one
+  exception (`_DEFERRED_FAILURE_NAMES`): its failures are still counted, but
+  `DOWN:Ubuntu-EOL` is keyed on cache age instead. It stays silent while the
+  cached schedule is under 72 hours old, and fires on the first failure
+  when the cache is missing, older, or dated in the future. A response that
+  ubuntu.com's cache marks `X-Cache-Status: STALE` or `UPDATING` (first word
+  of any entry) is a failed fetch for that source
+  (`_STALE_IS_FAILURE_NAMES`), never a parsed page. Ubuntu and Mint fall back to validated
   support caches (`ubuntu-eol.json` and `mint-supported.json`), preventing
   transient outages or partial parses from replacing reliable metadata.
 - **Malformed is not removed:** valid Fedora entries are still checked when
