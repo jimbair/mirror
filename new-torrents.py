@@ -2372,8 +2372,23 @@ def update_self() -> int:
             source = response.read(MAX_UPDATE_BYTES + 1)
             if len(source) > MAX_UPDATE_BYTES:
                 raise ValueError('download exceeds the 2 MiB size limit')
-            length = response.headers.get('Content-Length')
-            if length is not None and len(source) != int(length):
+            # Require the header rather than checking it only when present.
+            # TLS already guards the bytes it delivers; what it doesn't
+            # catch here is a connection that closes early, since
+            # read(amt) returns a short body without raising
+            # IncompleteRead. Without a length to compare, a cut that
+            # lands between top-level statements (say, dropping only the
+            # trailing `if __name__ == '__main__':` block) still parses
+            # and still defines every entry point checked below. That
+            # copy would install cleanly and then exit 0 on every cron
+            # run without checking anything. GitHub's raw endpoint sends
+            # Content-Length for this file, so a response without one is
+            # refused instead of installed unverified.
+            length = response.headers.get('Content-Length', '').strip()
+            if not re.fullmatch(r'[0-9]+', length):
+                raise ValueError('download has no valid Content-Length; '
+                                 'cannot verify it is complete')
+            if len(source) != int(length):
                 raise ValueError('incomplete download (Content-Length mismatch)')
         tree = ast.parse(source, filename=str(target))
         compile(tree, str(target), 'exec')

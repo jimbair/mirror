@@ -11,6 +11,7 @@ No external dependencies required. The script under test is imported directly;
 adjust SCRIPT_PATH below if you rename or move files.
 """
 
+import ast
 import fcntl
 import functools
 import gzip
@@ -4270,13 +4271,46 @@ class TestSelfUpdate(unittest.TestCase):
         replace.assert_not_called()
         self.assertIn('already up to date', self.stdout.getvalue())
 
-    def test_command_line_argv_and_response_without_content_length(self):
-        response = http_response(self.source)
+    def test_command_line_argv_runs_the_update(self):
         with patch('sys.argv', [str(self.target), '-u']), \
-                patch('urllib.request.urlopen', return_value=response), \
+                patch('urllib.request.urlopen', return_value=self.response()), \
                 patch('sys.stdout', io.StringIO()):
             self.assertEqual(nt.main(), 0)
         self.assertEqual(self.target.read_bytes(), self.source)
+
+    def test_download_without_a_valid_content_length_is_refused(self):
+        responses = [http_response(self.source)]  # header absent
+        for length in ('', '-1', '+%d' % len(self.source), '0x10', '1e3'):
+            responses.append(self.response(length=length))
+        for response in responses:
+            with self.subTest(length=response.headers.get('Content-Length')), \
+                    patch('urllib.request.urlopen', return_value=response):
+                self.assertEqual(self.run_update(), 1)
+                self.assertIn('no valid Content-Length', self.stderr.getvalue())
+                self.assert_unchanged()
+
+    def test_checker_cut_before_its_main_guard_is_refused(self):
+        """The truncation the length check exists for: losing only the
+        trailing __main__ block leaves Python that parses and defines every
+        entry point, so validation alone would install a script that exits
+        0 on every cron run without checking anything."""
+        full = SCRIPT_PATH.read_bytes()
+        cut = full[:full.rindex(b"\nif __name__ == '__main__':") + 1]
+        tree = ast.parse(cut)
+        self.assertTrue({'main', '_parse_args', '_run'} <= {
+            node.name for node in tree.body if isinstance(node, ast.FunctionDef)})
+        cases = [
+            # A close-delimited body that ends early looks complete.
+            (b'Connection: close\r\n', 'no valid Content-Length'),
+            (f'Content-Length: {len(full)}\r\n'.encode(), 'incomplete download'),
+        ]
+        for headers, message in cases:
+            with self.subTest(headers=headers), \
+                    patch('urllib.request.urlopen',
+                          return_value=http_wire_response(cut, headers)):
+                self.assertEqual(self.run_update(), 1)
+                self.assertIn(message, self.stderr.getvalue())
+                self.assert_unchanged()
 
     def test_update_through_a_symlink_preserves_the_link(self):
         link = self.root / 'linked-checker'

@@ -117,7 +117,9 @@ Keep them (and their comments) intact when refactoring.
 - **Self-update:** `--update` / `-u` is a standalone manual command, dispatched
   before the checker lock, prerequisites, or runtime state are touched. It
   downloads only `new-torrents.py` from GitHub `main`, limits the download to
-  2 MiB, validates Python without executing it, and atomically replaces the
+  2 MiB, requires a `Content-Length` matching the received bytes (a short
+  read does not raise, and a truncated script can still parse), validates
+  Python without executing it, and atomically replaces the
   resolved script path while preserving its permissions and launcher symlink.
   Validation expects `Checker`, `main`, `_parse_args`, and `_run`; keep it in
   sync with entry-point refactors. Updates never run as part of normal checks.

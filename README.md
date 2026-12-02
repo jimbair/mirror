@@ -107,8 +107,10 @@ python3.11 new-torrents.py --update
 ```
 
 Use the update option on its own. It requires network access and write access
-to the script's directory. The download is limited to 2 MiB and checked for
-valid Python and expected checker classes/functions without executing it.
+to the script's directory. The download is limited to 2 MiB, must carry a
+`Content-Length` that matches the bytes received (so a cut-short download is
+refused), and is checked for valid Python and expected checker
+classes/functions without executing it.
 It replaces the script atomically, preserving permissions and any symlink
 used to launch it. An identical download reports that it is already up to date.
 
