@@ -12,7 +12,8 @@ Additional client-name and peer-ID prefixes can be added in
 ~/.config/transmission-client-ban/signatures.txt, one per line, e.g.:
     client:AnotherDownloader/
     peer-id:-XX1234-
-The file is optional and reloaded on every invocation. Peer-ID matches also
+The file is optional and reloaded on every invocation. Client prefixes need at
+least 4 characters and peer-ID prefixes 4-20 bytes. Peer-ID matches also
 accept the same signature at the start of Transmission's displayed client name
 when a decoded peer ID is unavailable. Identifiers are self-reported.
 
@@ -23,6 +24,8 @@ the last successfully applied effective rules using readable CIDR notation.
 The PeerGuardian data sent to Transmission uses start-end ranges, not IPv6 CIDR.
 Previously saved bans remain in place even if a matching option is disabled.
 
+Applying runs hold a lock file beside blocked-ips.txt; an overlapping run
+exits with an error instead of competing for Transmission's blocklist URL.
 Run on the same host/network namespace as transmission-daemon by default.
 Client names and peer IDs are self-reported and may be spoofed.
 """
@@ -31,12 +34,14 @@ import argparse
 import base64
 import binascii
 from collections import defaultdict
+import fcntl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
 import os
 from pathlib import Path
 import signal
+import socket
 import sys
 import threading
 from urllib import error, parse, request
@@ -44,6 +49,10 @@ from urllib import error, parse, request
 DEFAULT_BLOCKLIST_URLS = {"", "https://www.example.com/blocklist", "http://www.example.com/blocklist"}
 DEFAULT_SIGNATURES_FILE = Path("~/.config/transmission-client-ban/signatures.txt").expanduser()
 DEFAULT_PEER_ID_PREFIXES = ("-GT0003-", "-PC0200-")
+# Matches are case-insensitive prefixes and every hit is saved permanently to
+# blocked-ips.txt, so a typo such as "client:T" would ban every Transmission
+# peer seen, for good. Require a meaningful prefix, like peer IDs' 4 bytes.
+MIN_CLIENT_PREFIX_LENGTH = 4
 
 
 class RPC:
@@ -174,6 +183,9 @@ def read_signatures(path):
         if not separator or not value:
             raise ValueError(f"Invalid signature in {path}, line {num}: {line!r}")
         if kind == "client":
+            if len(value) < MIN_CLIENT_PREFIX_LENGTH:
+                raise ValueError(f"Client prefix in {path}, line {num} must be at least "
+                                 f"{MIN_CLIENT_PREFIX_LENGTH} characters: {value!r}")
             client_prefixes.add(value)
         elif kind == "peer-id":
             peer_id_prefixes.add(value)
@@ -283,7 +295,12 @@ def reload_blocklist(rpc, payload, bind_address, advertise_host, port, allow_exi
         def log_message(self, *_args):
             pass
 
-    server = ThreadingHTTPServer((bind_address, port), Handler)
+    class Server(ThreadingHTTPServer):
+        # HTTPServer always creates an IPv4 socket, so an IPv6 --bind-address
+        # failed with an address-family error before anything was served.
+        address_family = socket.AF_INET6 if ":" in bind_address else socket.AF_INET
+
+    server = Server((bind_address, port), Handler)
     server.daemon_threads = True
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -308,6 +325,27 @@ def reload_blocklist(rpc, payload, bind_address, advertise_host, port, allow_exi
         server.shutdown()
         server.server_close()
         thread.join(timeout=3)
+
+
+def acquire_lock(path):
+    """Hold an exclusive lock for this process's lifetime, or refuse loudly."""
+    # Two applying runs would each repoint blocklist_url while the other's
+    # blocklist_update was fetching, and each would mistake the other's live
+    # temporary URL for an interrupted run's leftover. flock is tied to this
+    # open file, so a crash, SIGKILL, or reboot cannot leave a stale lock.
+    # Open without truncating so a refused run keeps the holder's PID.
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = path.open("a", encoding="ascii")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        raise RuntimeError(f"Another run holds {path}; refusing to overlap") from None
+    handle.seek(0)
+    handle.truncate()
+    handle.write(f"{os.getpid()}\n")
+    handle.flush()
+    return handle
 
 
 def exit_on_signal(signum, _frame):
@@ -353,13 +391,9 @@ def main(argv=None):
     if args.ipv6_threshold < 0:
         parser.error("--ipv6-threshold cannot be negative")
 
-    # Preserve the original per-IP observation log, and separately remember the
-    # effective rules last applied. This permits future threshold changes and
-    # avoids unnecessary reloads when a new IP is already inside a banned /64.
-    rules_file = args.state_file.with_name("blocked-rules.txt")
     extra_clients, extra_peers = read_signatures(args.signatures_file.expanduser())
-    if not args.client_prefix:
-        parser.error("--client-prefix cannot be empty")
+    if len(args.client_prefix) < MIN_CLIENT_PREFIX_LENGTH:
+        parser.error(f"--client-prefix must be at least {MIN_CLIENT_PREFIX_LENGTH} characters")
     client_prefixes = {args.client_prefix, *extra_clients}
     peer_id_strings = set(DEFAULT_PEER_ID_PREFIXES) | extra_peers
     if not args.block_gt0003:
@@ -367,6 +401,21 @@ def main(argv=None):
     if not args.block_pc0200:
         peer_id_strings.discard("-PC0200-")
     peer_id_prefixes = {validate_peer_id_prefix(value) for value in peer_id_strings}
+
+    # Dry runs change nothing, so they may preview alongside a running job.
+    lock = None if args.dry_run else acquire_lock(args.state_file.with_name("lock"))
+    try:
+        run(args, client_prefixes, peer_id_strings, peer_id_prefixes)
+    finally:
+        if lock is not None:
+            lock.close()
+
+
+def run(args, client_prefixes, peer_id_strings, peer_id_prefixes):
+    # Preserve the original per-IP observation log, and separately remember the
+    # effective rules last applied. This permits future threshold changes and
+    # avoids unnecessary reloads when a new IP is already inside a banned /64.
+    rules_file = args.state_file.with_name("blocked-rules.txt")
     rpc = RPC(args.rpc_url, args.username, args.password)
     info = rpc.call("session_get", {"fields": ["version", "rpc_version"]})
     if info.get("rpc_version", 0) < 18:

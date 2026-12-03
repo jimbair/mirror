@@ -189,7 +189,9 @@ default), escalating IPv6 offenders to their /64. It serves the blocklist from
 a temporary loopback listener and restores Transmission's previous blocklist
 URL afterwards, including on SIGTERM or SIGHUP. If an earlier run was killed
 before restoring, the next reload recognizes its own leftover URL and repairs
-it. See `--help` for options and state files.
+it. Applying runs take a lock beside the state files, so an overlapping run
+exits with an error instead. Client-name prefixes need at least 4 characters.
+See `--help` for options and state files.
 
 ## Tests and development
 

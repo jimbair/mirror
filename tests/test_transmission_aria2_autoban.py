@@ -8,9 +8,12 @@ loopback, and the fake downloads it the way blocklist_update would.
 
 import base64
 import contextlib
+import fcntl
 import importlib.util
 import io
+import os
 import signal
+import socket
 import sys
 import tempfile
 import unittest
@@ -24,6 +27,18 @@ _spec = importlib.util.spec_from_file_location('transmission_aria2_autoban', SCR
 autoban = importlib.util.module_from_spec(_spec)
 sys.modules[_spec.name] = autoban
 _spec.loader.exec_module(autoban)
+
+
+
+def ipv6_loopback_available():
+    # Some CI containers run without IPv6, even on loopback.
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as probe:
+            probe.bind(('::1', 0))
+    except OSError:
+        return False
+    return True
+
 
 DEFAULT_URL = 'http://www.example.com/blocklist'
 CUSTOM_URL = 'https://lists.example.org/level1.p2p'
@@ -101,6 +116,17 @@ class TestReloadBlocklist(unittest.TestCase):
         self.assertTrue(fake.blocklist_enabled)
         self.assertEqual(fake.methods(), [
             'session_get', 'session_set', 'blocklist_update', 'session_set', 'session_set'])
+
+    @unittest.skipUnless(ipv6_loopback_available(), 'IPv6 loopback is unavailable')
+    def test_ipv6_listener_serves_the_payload(self):
+        # HTTPServer defaults to IPv4 sockets; an IPv6 --bind-address used to
+        # fail with an address-family error before anything was served.
+        fake = FakeTransmission()
+        with contextlib.redirect_stderr(io.StringIO()):
+            count = autoban.reload_blocklist(fake, self.PAYLOAD, '::1', '::1', 0, False)
+        self.assertEqual(count, 2)
+        self.assertEqual(fake.served, self.PAYLOAD.decode('ascii'))
+        self.assertEqual(fake.blocklist_url, DEFAULT_URL)
 
     def test_custom_url_is_refused_without_changing_transmission(self):
         fake = FakeTransmission(blocklist_url=CUSTOM_URL)
@@ -258,6 +284,8 @@ class TestStateFiles(unittest.TestCase):
 
         for text, message in (('clinet:Typo/\n', 'Unknown signature type'),
                               ('client:\n', 'Invalid signature'),
+                              ('client: T \n', 'at least 4 characters'),
+                              ('client:aria\npeer-id:-XX1234-\nclient:qB\n', 'line 3'),
                               ('peer-id -XX1234-\n', 'Invalid signature')):
             with self.subTest(text=text):
                 path.write_text(text)
@@ -317,6 +345,43 @@ class TestMain(unittest.TestCase):
         self.assertNotIn('session_set', self.fake.methods())
         self.assertFalse(self.state.exists())
         self.assertFalse(self.rules.exists())
+
+    def test_short_client_prefix_option_is_a_usage_error(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as raised:
+            self._main('--client-prefix', 'ar')
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn('at least 4 characters', stderr.getvalue())
+        self.assertEqual(self.fake.calls, [])
+
+    def _hold_lock(self):
+        lock_path = self.root / 'lock'
+        holder = lock_path.open('w')
+        self.addCleanup(holder.close)
+        holder.write('4242\n')
+        holder.flush()
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return lock_path
+
+    def test_overlapping_run_is_refused_before_contacting_transmission(self):
+        lock_path = self._hold_lock()
+        with self.assertRaisesRegex(RuntimeError, 'refusing to overlap'):
+            self._main()
+        self.assertEqual(self.fake.calls, [])
+        self.assertFalse(self.state.exists())
+        # The refused run must not erase the holder's diagnostic PID.
+        self.assertEqual(lock_path.read_text(), '4242\n')
+
+    def test_dry_run_does_not_need_the_lock(self):
+        self._hold_lock()
+        self.assertIn('DRY RUN', self._main('--dry-run'))
+
+    def test_applying_run_records_its_pid_and_releases_the_lock(self):
+        self._main()
+        lock_path = self.root / 'lock'
+        self.assertEqual(lock_path.read_text(), f'{os.getpid()}\n')
+        with lock_path.open('a') as probe:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def test_apply_then_rerun_without_changes_skips_the_reload(self):
         output = self._main()

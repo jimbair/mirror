@@ -154,6 +154,16 @@ and disk → emit `NEW:`/`ORPHAN:`/`STALE:`/`EOL:`/`DROPPED:`/`MISSING:` alerts.
   replace it and restore to an empty URL, without `--allow-existing-url`.
   Any other non-default URL is a custom list and must still be refused
   without the override, so keep the leftover match narrow.
+- Applying runs hold an `fcntl.flock` on `lock` beside the state file and
+  refuse loudly (exit 1) when it is held. Without it, two runs would mistake
+  each other's live temporary URL for a leftover. Dry runs skip the lock.
+  As in the checker, open without truncating and write the PID only after
+  acquiring the lock.
+- Client-name prefixes need at least 4 characters (peer-ID prefixes 4-20
+  bytes). Matches are saved permanently to `blocked-ips.txt`, so an overly
+  short prefix would ban legitimate peers for good.
+- The temporary listener chooses an IPv6 socket for an IPv6
+  `--bind-address`; `HTTPServer` alone always creates an IPv4 socket.
 - Tests in `tests/test_transmission_aria2_autoban.py` use a fake RPC that
   downloads the real payload from the loopback listener, and call `main()`
   with an explicit `argv` list.
