@@ -94,6 +94,29 @@ ipv6_stats() { printf 'IPv6 <share> & interface\\n'; }
         self._assert_unchanged(self._run(
             'remote() { printf "Transmission unavailable\\n"; return 17; }\nmain'))
 
+    def test_unrecognized_listing_preserves_both_fragments(self):
+        # transmission-remote can print something other than its table and
+        # still exit 0; only a header-and-total listing may be published.
+        cases = {
+            'error text': 'Error: Unauthorized\n',
+            'missing total': '\n'.join([HEADER, *ROWS]) + '\n',
+            'missing header': '\n'.join([*ROWS, SUMMARY]) + '\n',
+        }
+        for label, listing in cases.items():
+            with self.subTest(label):
+                self.remote.write_text(listing)
+                result = self._run()
+                self._assert_unchanged(result)
+                self.assertIn('unexpected transmission-remote -l output', result.stderr)
+
+    def test_indented_production_header_is_accepted(self):
+        # transmission-remote right-aligns the ID column, so the real header
+        # starts with spaces.
+        self.remote.write_text('\n'.join(['    ' + HEADER, *ROWS, SUMMARY]) + '\n')
+        result = self._run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(self.header.read_text(), r'Currently seeding\s+5 torrents')
+
     def test_empty_transmission_preserves_both_fragments(self):
         self.remote.write_text('')
         self._assert_unchanged(self._run())

@@ -54,8 +54,19 @@ build_footer() {
 
 main() {
   local REMOTE
+  local FIRST LAST HEADER_RE
   REMOTE=$("${TRANSMISSION_REMOTE}" -l) || return 1
   [[ -n "${REMOTE}" ]] || return 1
+  # A zero exit status alone does not prove a listing. Require the table
+  # header and the Sum: total so an error message or a format change cannot
+  # publish a wrong torrent count and size over the last good page.
+  HEADER_RE='^[[:space:]]*ID[[:space:]].*[[:space:]]Name[[:space:]]*$'
+  FIRST=$(head -n 1 <<< "${REMOTE}") || return 1
+  LAST=$(tail -n 1 <<< "${REMOTE}") || return 1
+  if [[ ! "${FIRST}" =~ ${HEADER_RE} || "${LAST}" != Sum:* ]]; then
+    echo "mirror-index: unexpected transmission-remote -l output; keeping the previous page" >&2
+    return 1
+  fi
 
   # Build both fragments before publishing either. Staging beside the public
   # files makes each rename atomic; copying from /tmp can expose empty or

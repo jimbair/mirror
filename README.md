@@ -151,8 +151,9 @@ Debian's rsync listing has a separate 60-second timeout.
 autoindex wrapper. The `.theme` directory and nginx integration must already
 exist, and the cron user needs write access to that directory. Both fragments
 are built before publication; each is replaced atomically with mode `0644`.
-A collection or build failure leaves both previous fragments in place. A
-failure of the second rename can leave a new header with the previous footer;
+A collection or build failure leaves both previous fragments in place,
+including Transmission output that lacks its `ID … Name` header or `Sum:`
+total line. A failure of the second rename can leave a new header with the previous footer;
 the command still exits non-zero, and each fragment remains complete.
 
 The footer publishes the complete speedtest log, vnStat output, IPv6

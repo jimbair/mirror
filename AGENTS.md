@@ -288,8 +288,10 @@ they live:
 - `mirror-index.sh` — generates nginx autoindex header/footer fragments in
   `Downloads/.theme/` using Transmission, vnStat, IPv6 statistics, and the
   speedtest log. Build both before publishing, HTML-escape dynamic text, and
-  replace each atomically with mode `0644`. It and the checker query
-  Transmission independently. Tests in `tests/test_mirror_index.py` stub
+  replace each atomically with mode `0644`. Publish only a listing that
+  starts with the `ID … Name` header and ends with the `Sum:` total, since
+  `transmission-remote` can exit 0 without printing its table. It and the
+  checker query Transmission independently. Tests in `tests/test_mirror_index.py` stub
   collectors and use disposable directories; CI runs them on Ubuntu and AlmaLinux.
 - `transmission-upgrade.sh` — builds Transmission from source on AlmaLinux
   (root, dnf) while upstream package bugs are open. Destructive by design
