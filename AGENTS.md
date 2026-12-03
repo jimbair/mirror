@@ -295,6 +295,11 @@ they live:
   matches the requested release before reporting success. Release metadata
   must yield a plain version tag and exactly one `sha256:` asset digest;
   `jq -r` prints `null` for missing fields, so keep the `// empty` guards.
+  Compare versions with `sort -V` and never downgrade a newer local build.
+  Download to `<tarball>.part` and rename only after curl succeeds. When the
+  service was restarted, confirm with `-ef` that its `/proc/<MainPID>/exe` is
+  the installed daemon; do not run `transmission-daemon --version` as root,
+  because it loads settings from root's config directory before exiting.
   These paths and service recovery are covered by
   `tests/test_transmission_upgrade.py` with host commands stubbed in CI.
   A failed install or interruption attempts to restore a previously running

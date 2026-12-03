@@ -81,6 +81,72 @@ class TestReleaseMetadata(unittest.TestCase):
                 self.assertEqual(result.stdout, '')
 
 
+class TestVersionOrdering(unittest.TestCase):
+    def _newer(self, first, second):
+        result = subprocess.run(
+            ['bash', '-c', 'source "$1"; version_newer "$2" "$3"',
+             'upgrade-ordering-test', str(SCRIPT), first, second],
+            capture_output=True, text=True, timeout=5)
+        return result.returncode == 0
+
+    def test_components_compare_numerically(self):
+        self.assertTrue(self._newer('4.10.0', '4.9.0'))
+        self.assertTrue(self._newer('4.2.0', '4.1.4'))
+        self.assertTrue(self._newer('5.0', '4.1.4'))
+
+    def test_older_or_equal_versions_are_not_newer(self):
+        # An older install must still upgrade; equal versions are handled as
+        # "already up to date" before this comparison.
+        for first, second in (('4.9.0', '4.10.0'), ('4.1.3', '4.1.4'), ('4.1.4', '4.1.4')):
+            with self.subTest(first=first, second=second):
+                self.assertFalse(self._newer(first, second))
+
+
+class TestTarballDownload(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='transmission download test ')
+        self.addCleanup(self.tmp.cleanup)
+        self.tarball = Path(self.tmp.name) / 'transmission-4.1.4.tar.xz'
+
+    def _run(self, curl_body):
+        # The stub writes wherever the script's -o points, like curl would.
+        body = '''source "$1"
+TARBALL=transmission-4.1.4.tar.xz
+TARBALL_PATH=$2
+RELEASE_BASE=https://downloads.invalid/4.1.4
+log() { :; }
+curl() {
+    local output=
+    while (( $# )); do
+        if [[ "$1" == -o ]]; then output=$2; shift; fi
+        shift
+    done
+''' + curl_body + '''
+}
+fetch_tarball
+printf 'FETCHED\\n'
+'''
+        return subprocess.run(
+            ['bash', '-c', body, 'upgrade-download-test', str(SCRIPT), str(self.tarball)],
+            capture_output=True, text=True, timeout=5)
+
+    def test_completed_download_is_renamed_into_place(self):
+        result = self._run('printf complete > "$output"')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('FETCHED', result.stdout)
+        self.assertEqual(self.tarball.read_text(), 'complete')
+        self.assertFalse(self.tarball.with_name(self.tarball.name + '.part').exists())
+
+    def test_interrupted_download_leaves_no_reusable_tarball(self):
+        # Previously the partial file sat at the final name, was reused on
+        # the next run as "already present", and failed its checksum.
+        result = self._run('printf partial > "$output"; return 18')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Tarball download failed', result.stderr)
+        self.assertNotIn('FETCHED', result.stdout)
+        self.assertEqual(list(Path(self.tmp.name).iterdir()), [])
+
+
 class TestUpgradePreparation(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='transmission upgrade test ')
@@ -212,6 +278,84 @@ verify_install
         self.assertNotIn('Upgrade complete', result.stdout)
 
 
+class TestRunningDaemonVerification(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='transmission daemon test ')
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.daemon = self.root / 'transmission-daemon'
+        self.daemon.write_text('installed build')
+        self.old_daemon = self.root / 'old-transmission-daemon'
+        self.old_daemon.write_text('previous build')
+        self.proc = self.root / 'proc'
+
+    def _process(self, pid, executable):
+        # /proc/<pid>/exe behaves like a symlink to the started executable.
+        (self.proc / str(pid)).mkdir(parents=True)
+        (self.proc / str(pid) / 'exe').symlink_to(executable)
+
+    def _run(self, main_pid='4321', show_status=0, restarted='true'):
+        body = '''source "$1"
+LATEST_VERSION=4.1.4
+TRANSMISSION_REMOTE=remote
+TRANSMISSION_DAEMON=$2
+PROC_ROOT=$3
+main_pid=$4
+show_status=$5
+SERVICE_RESTARTED=$6
+remote() { printf 'transmission-remote 4.1.4 (build abc123)\\n'; }
+systemctl() {
+    # Log to stderr: stdout is the MainPID value the script captures.
+    printf 'SYSTEMCTL:%s\\n' "$*" >&2
+    [[ "$*" == "show --property=MainPID --value transmission-daemon" ]] || return 99
+    printf '%s\\n' "$main_pid"
+    return "$show_status"
+}
+verify_install
+'''
+        return subprocess.run(
+            ['bash', '-c', body, 'upgrade-daemon-test', str(SCRIPT), str(self.daemon),
+             str(self.proc), main_pid, str(show_status), restarted],
+            capture_output=True, text=True, timeout=5)
+
+    def test_restarted_service_running_the_installed_binary_succeeds(self):
+        self._process(4321, self.daemon)
+        result = self._run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('(PID 4321) is running the installed', result.stdout)
+        self.assertIn('Upgrade complete. Installed version: 4.1.4', result.stdout)
+
+    def test_service_running_another_binary_fails(self):
+        # For example, a unit whose ExecStart still names a distro binary, or
+        # a process started from the file this install replaced.
+        self._process(4321, self.old_daemon)
+        result = self._run()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('is not running the installed', result.stderr)
+        self.assertNotIn('Upgrade complete', result.stdout)
+
+    def test_missing_main_process_fails(self):
+        for main_pid in ('0', '', 'unknown'):
+            with self.subTest(main_pid=main_pid):
+                result = self._run(main_pid=main_pid)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('has no running main process', result.stderr)
+                self.assertNotIn('Upgrade complete', result.stdout)
+
+    def test_failed_systemd_query_fails(self):
+        self._process(4321, self.daemon)
+        result = self._run(show_status=1)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Could not query the main process', result.stderr)
+        self.assertNotIn('Upgrade complete', result.stdout)
+
+    def test_service_that_was_not_restarted_is_not_checked(self):
+        result = self._run(restarted='false')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('SYSTEMCTL:', result.stderr)
+        self.assertIn('Upgrade complete', result.stdout)
+
+
 class TestUpgradeServiceRecovery(unittest.TestCase):
     def _run(self, *, running=True, stop_result=0, install_result=0,
              start_result=0, interrupt=False):
@@ -246,6 +390,7 @@ cmake() {
 }
 install_build
 printf 'FINAL_ACTIVE:%s\\n' "$active"
+printf 'RESTARTED:%s\\n' "$SERVICE_RESTARTED"
 '''
         return subprocess.run(
             ['bash', '-c', body, 'transmission-upgrade-test', str(SCRIPT),
@@ -266,6 +411,7 @@ printf 'FINAL_ACTIVE:%s\\n' "$active"
             'SYSTEMCTL:is-active --quiet transmission-daemon',
         ])
         self.assertIn('FINAL_ACTIVE:true', result.stdout)
+        self.assertIn('RESTARTED:true', result.stdout)
 
     def test_successful_upgrade_keeps_an_inactive_service_stopped(self):
         result = self._run(running=False)
@@ -274,6 +420,7 @@ printf 'FINAL_ACTIVE:%s\\n' "$active"
         self.assertNotIn('SYSTEMCTL:stop', result.stdout)
         self.assertNotIn('SYSTEMCTL:start', result.stdout)
         self.assertIn('FINAL_ACTIVE:false', result.stdout)
+        self.assertIn('RESTARTED:false', result.stdout)
 
     def test_failed_stop_aborts_before_installation(self):
         result = self._run(stop_result=1)

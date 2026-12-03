@@ -180,8 +180,13 @@ interruption also preserve it and clean up that session's temporary file.
 preparation failures, and requires the installed client version to match the
 requested release before reporting success. It stops before downloading if
 GitHub's release metadata lacks a plain version tag or a `sha256:` digest
-for the source tarball. A failed install attempts to restore a previously
-running service and still exits non-zero; installed files are not rolled back.
+for the source tarball. It never downgrades: an installed version newer than
+the latest release is left alone. Downloads are staged as `.part` files and
+renamed when complete. When the service was running, the script restarts it
+and confirms the running process is the newly installed
+`/usr/local/bin/transmission-daemon`. A failed install attempts to restore a
+previously running service and still exits non-zero; installed files are not
+rolled back.
 
 `transmission_aria2_autoban.py` blocks peers whose self-reported client name
 or peer ID matches configured signatures (aria2, `-GT0003-`, and `-PC0200-` by

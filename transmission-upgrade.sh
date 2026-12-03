@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build and upgrade Transmission from source on alma10 
+# Build and upgrade Transmission from source on alma10
 # until BZ#2401885 / BZ#2401887 are resolved.
 #
 # Must be run as root
@@ -9,6 +9,8 @@ SRC_DIR="/usr/src/transmission"
 GITHUB_API="https://api.github.com/repos/transmission/transmission/releases/latest"
 SERVICE="transmission-daemon"
 TRANSMISSION_REMOTE="/usr/local/bin/transmission-remote"
+TRANSMISSION_DAEMON="/usr/local/bin/transmission-daemon"
+PROC_ROOT="/proc"
 
 # Helpers
 log()  { echo "[$(date '+%H:%M:%S')] $*"; }
@@ -18,6 +20,14 @@ installed_version() {
     local output
     output=$("$TRANSMISSION_REMOTE" --version 2>&1) || return 1
     grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' <<< "$output" | head -1
+}
+
+# True when $1 is strictly newer than $2. sort -V compares each numeric
+# component, so 4.10.0 is newer than 4.9.0; a plain string test would treat
+# any difference as an upgrade and downgrade a newer local build.
+version_newer() {
+    [[ "$1" != "$2" ]] \
+        && [[ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n 1)" == "$1" ]]
 }
 
 # jq -r prints the string "null" for a missing field, and "null" passes a
@@ -45,6 +55,22 @@ release_digest() {
     printf '%s\n' "${digest#sha256:}"
 }
 
+fetch_tarball() {
+    # Download beside the final name and rename only after curl succeeds. A
+    # cut-off transfer written straight to $TARBALL_PATH was later reused as
+    # "already present", failed its checksum, and needed another run. The
+    # speed limit aborts a stalled transfer instead of waiting indefinitely.
+    local partial="$TARBALL_PATH.part"
+    log "Downloading $TARBALL..."
+    if ! curl -fL --progress-bar --connect-timeout 15 \
+            --speed-limit 1024 --speed-time 60 \
+            -o "$partial" "$RELEASE_BASE/$TARBALL"; then
+        rm -f -- "$partial"
+        die "Tarball download failed: $RELEASE_BASE/$TARBALL"
+    fi
+    mv -f -- "$partial" "$TARBALL_PATH" || die "Could not move download into place: $TARBALL_PATH"
+}
+
 prepare_build() {
     if [[ -d "$BUILD_DIR" ]]; then
         log "Source directory already exists; removing stale build: $BUILD_DIR"
@@ -60,6 +86,21 @@ prepare_build() {
     cd -- "$BUILD_DIR" || die "Could not enter source directory: $BUILD_DIR"
 }
 
+verify_running_daemon() {
+    local pid
+    pid=$(systemctl show --property=MainPID --value "$SERVICE") \
+        || die "Could not query the main process of $SERVICE"
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || die "$SERVICE has no running main process (MainPID=$pid)"
+    # Compare files rather than asking the daemon for its version: running
+    # transmission-daemon --version as root loads settings from root's config
+    # directory before it exits. /proc/<pid>/exe resolves to the file the
+    # process was started from, even after that path is replaced, so -ef (same
+    # device and inode) proves the service runs the binary this install wrote.
+    [[ "$PROC_ROOT/$pid/exe" -ef "$TRANSMISSION_DAEMON" ]] \
+        || die "$SERVICE (PID $pid) is not running the installed $TRANSMISSION_DAEMON; check the unit's ExecStart"
+    log "$SERVICE (PID $pid) is running the installed $TRANSMISSION_DAEMON."
+}
+
 verify_install() {
     local installed_now
     installed_now=$(installed_version) || die "Failed to query installed version after install"
@@ -68,6 +109,11 @@ verify_install() {
     # place. Check the requested release before reporting upgrade success.
     [[ "$installed_now" == "$LATEST_VERSION" ]] \
         || die "Installed version $installed_now does not match expected $LATEST_VERSION"
+    # The client check proves what was installed, not what the service runs.
+    # A daemon that was stopped before the upgrade stays stopped, unchecked.
+    if [[ "$SERVICE_RESTARTED" == true ]]; then
+        verify_running_daemon
+    fi
     log "Upgrade complete. Installed version: $installed_now"
 }
 
@@ -96,6 +142,7 @@ restore_service_on_exit() {
 
 install_build() {
     RESTART_SERVICE=false
+    SERVICE_RESTARTED=false
     trap restore_service_on_exit EXIT
     trap 'exit 129' HUP
     trap 'exit 130' INT
@@ -116,7 +163,10 @@ install_build() {
         log "Restarting $SERVICE..."
         restart_service || die "$SERVICE failed to start — check: journalctl -u $SERVICE"
         RESTART_SERVICE=false
+        SERVICE_RESTARTED=true
         log "$SERVICE restarted successfully."
+    else
+        log "$SERVICE was not running before the upgrade; leaving it stopped."
     fi
     trap - EXIT HUP INT TERM
 }
@@ -136,7 +186,7 @@ command -v dnf &>/dev/null || die "This script requires dnf"
 
 # Check build / runtime dependencies
 MISSING=()
-for pkg in cmake gcc gcc-c++ make pkgconf-pkg-config curl jq; do
+for pkg in cmake gcc gcc-c++ make pkgconf-pkg-config curl jq xz libcurl-devel; do
     rpm -q "$pkg" &>/dev/null || MISSING+=("$pkg")
 done
 if [[ ${#MISSING[@]} -gt 0 ]]; then
@@ -146,7 +196,8 @@ fi
 
 # Cache the API response for both version and checksum data
 log "Checking GitHub for latest Transmission release..."
-API_RESPONSE=$(curl -fsSL "$GITHUB_API") || die "GitHub API request failed."
+API_RESPONSE=$(curl -fsSL --connect-timeout 15 --max-time 60 "$GITHUB_API") \
+    || die "GitHub API request failed."
 
 # Check upstream for a new release
 LATEST_VERSION=$(release_version "$API_RESPONSE") \
@@ -172,6 +223,10 @@ if [[ "$INSTALLED_VERSION" == "$LATEST_VERSION" ]]; then
     log "Already up to date ($INSTALLED_VERSION). Nothing to do."
     exit 0
 fi
+if version_newer "$INSTALLED_VERSION" "$LATEST_VERSION"; then
+    log "Installed $INSTALLED_VERSION is newer than the latest release $LATEST_VERSION; not downgrading."
+    exit 0
+fi
 
 # We've got one!
 log "Upgrade available: $INSTALLED_VERSION -> $LATEST_VERSION"
@@ -186,9 +241,7 @@ mkdir -p -- "$SRC_DIR" || die "Could not create source directory: $SRC_DIR"
 if [[ -f "$TARBALL_PATH" ]]; then
     log "Tarball already present: $TARBALL_PATH"
 else
-    log "Downloading $TARBALL..."
-    curl -fL --progress-bar -o "$TARBALL_PATH" "$RELEASE_BASE/$TARBALL" \
-        || die "Tarball download failed: $RELEASE_BASE/$TARBALL"
+    fetch_tarball
 fi
 
 # Check the checksum baby
