@@ -197,6 +197,14 @@ class TestIPv6Stats(unittest.TestCase):
                 finally:
                     path.write_text(original)
 
+    def test_short_interface_row_fails_cleanly(self):
+        self.dev.write_text(DEV_HEADER + 'eth0: 600 1 0 0\n')
+        result, stdout, stderr = self._main()
+        self.assertEqual(result, 1)
+        self.assertEqual(stdout, '')
+        self.assertTrue(stderr.startswith('error: malformed /proc/net/dev row'))
+        self.assertNotIn('Traceback', stderr)
+
     def test_missing_ipv6_octet_counter_fails_cleanly(self):
         (self.snmp / 'eth0').write_text('Ip6InOctets 200\n')
         result, stdout, stderr = self._main()

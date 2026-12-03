@@ -93,6 +93,13 @@ def total_bytes_for(interface: str) -> int:
         if name.strip() != interface:
             continue
         fields = rest.split()
+        # rx_bytes is field 0 and tx_bytes field 8. A short row used to raise
+        # IndexError, which escaped main()'s handler as a traceback.
+        if len(fields) < 9:
+            raise RuntimeError(
+                f"malformed /proc/net/dev row for {interface!r}: "
+                f"{len(fields)} fields, expected at least 9"
+            )
         rx_bytes = int(fields[0])
         tx_bytes = int(fields[8])
         return rx_bytes + tx_bytes
