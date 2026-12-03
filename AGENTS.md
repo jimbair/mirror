@@ -23,6 +23,7 @@ python3 tests/test_ipv6_stats.py -v  # IPv6 counters and route selection tests
 python3 tests/test_transmission_upgrade.py -v  # preparation, version, service tests
 python3 tests/test_new_speedtest.py -v  # isolated interactive publication tests
 python3 tests/test_debian_torrents_fetch.py -v  # isolated torrent collection tests
+python3 tests/test_transmission_aria2_autoban.py -v  # fake-RPC peer blocking tests
 python3 new-torrents.py --help  # checker CLI; select with a positional name
 python3 new-torrents.py mint  # just Mint; names are case-insensitive
 python3 new-torrents.py --update  # manual in-place self-update; -u also works
@@ -142,6 +143,20 @@ and disk → emit `NEW:`/`ORPHAN:`/`STALE:`/`EOL:`/`DROPPED:`/`MISSING:` alerts.
   do not label it as IPv4. The boot timestamp assumes intact counter lifetimes.
   Keep collection stateless. Tests use synthetic `/proc` files, including
   counter changes between reads, and run on Ubuntu and AlmaLinux in CI.
+
+### transmission_aria2_autoban.py (peer blocking)
+
+- A reload temporarily points Transmission's `blocklist_url` at the script's
+  own loopback listener (`http://<advertise-host>:<port>/blocklist`) and
+  restores the previous URL in a `finally`. SIGTERM and SIGHUP are turned
+  into `SystemExit` so that restore runs on a cron timeout or dropped session.
+- A saved URL of exactly that shape is a leftover from an interrupted run:
+  replace it and restore to an empty URL, without `--allow-existing-url`.
+  Any other non-default URL is a custom list and must still be refused
+  without the override, so keep the leftover match narrow.
+- Tests in `tests/test_transmission_aria2_autoban.py` use a fake RPC that
+  downloads the real payload from the loopback listener, and call `main()`
+  with an explicit `argv` list.
 
 ## Adding a new distro checker
 

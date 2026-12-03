@@ -36,9 +36,10 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import signal
 import sys
 import threading
-from urllib import error, request
+from urllib import error, parse, request
 
 DEFAULT_BLOCKLIST_URLS = {"", "https://www.example.com/blocklist", "http://www.example.com/blocklist"}
 DEFAULT_SIGNATURES_FILE = Path("~/.config/transmission-client-ban/signatures.txt").expanduser()
@@ -230,10 +231,39 @@ def pg_payload(rules):
     return "".join(lines).encode("ascii")
 
 
+def is_leftover_url(url, advertise_host):
+    """Recognize the temporary URL a previous run failed to restore."""
+    # reload_blocklist points Transmission at http://<advertise-host>:<random
+    # port>/blocklist and restores the original URL in a finally block. A
+    # SIGKILL, a reboot, or a failed restore RPC leaves that dead address saved
+    # in Transmission. Treating it as a custom URL made every later run refuse,
+    # and the suggested --allow-existing-url then "restored" the dead address
+    # again, so the job stayed broken until settings were edited by hand. Only
+    # the exact shape this script generates (explicit port, no query) matches;
+    # anything else is still a custom list that needs --allow-existing-url.
+    try:
+        parts = parse.urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return False
+    return (parts.scheme == "http" and parts.hostname == advertise_host.lower()
+            and port is not None and parts.path == "/blocklist"
+            and not parts.query and not parts.fragment
+            and parts.username is None and parts.password is None)
+
+
 def reload_blocklist(rpc, payload, bind_address, advertise_host, port, allow_existing_url):
     session = rpc.call("session_get", {"fields": ["blocklist_url", "blocklist_enabled"]})
     original_url = session.get("blocklist_url", "")
-    if original_url not in DEFAULT_BLOCKLIST_URLS and not allow_existing_url:
+    restore_url = original_url
+    if is_leftover_url(original_url, advertise_host):
+        # The pre-interruption URL is unknowable. A leftover can only exist
+        # after a run that was allowed to replace it, so return to an empty
+        # (default) URL rather than preserving a dead local address.
+        print(f"WARNING: Replacing a temporary blocklist URL left by an interrupted run: "
+              f"{original_url}", file=sys.stderr)
+        restore_url = ""
+    elif original_url not in DEFAULT_BLOCKLIST_URLS and not allow_existing_url:
         raise RuntimeError(
             "Transmission has a custom blocklist URL. Updating would replace its downloaded "
             "list. Refusing; use --allow-existing-url only if you accept that tradeoff."
@@ -272,7 +302,7 @@ def reload_blocklist(rpc, payload, bind_address, advertise_host, port, allow_exi
     finally:
         if changed:
             try:
-                rpc.call("session_set", {"blocklist_url": original_url})
+                rpc.call("session_set", {"blocklist_url": restore_url})
             except Exception as exc:
                 print(f"WARNING: Could not restore original blocklist URL: {exc}", file=sys.stderr)
         server.shutdown()
@@ -280,7 +310,21 @@ def reload_blocklist(rpc, payload, bind_address, advertise_host, port, allow_exi
         thread.join(timeout=3)
 
 
-def main():
+def exit_on_signal(signum, _frame):
+    """Unwind on termination so reload_blocklist restores Transmission's URL."""
+    raise SystemExit(128 + signum)
+
+
+def install_signal_handlers():
+    # Python's default SIGTERM/SIGHUP action ends the process without running
+    # finally blocks, which would leave Transmission pointed at the temporary
+    # URL. A cron timeout sends SIGTERM; a dropped SSH session during a manual
+    # run sends SIGHUP. SIGINT already unwinds through KeyboardInterrupt.
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, exit_on_signal)
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--rpc-url", default=os.getenv("TRANSMISSION_RPC_URL", "http://127.0.0.1:9091/transmission/rpc"))
     parser.add_argument("--username", default=os.getenv("TRANSMISSION_RPC_USER", ""))
@@ -305,7 +349,7 @@ def main():
     parser.add_argument("--port", type=int, default=0, help="Temporary HTTP port (0 = random)")
     parser.add_argument("--allow-existing-url", action="store_true",
                         help="Allow replacing a downloaded custom Transmission blocklist")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.ipv6_threshold < 0:
         parser.error("--ipv6-threshold cannot be negative")
 
@@ -393,6 +437,7 @@ def main():
 
 
 if __name__ == "__main__":
+    install_signal_handlers()
     try:
         main()
     except (OSError, ValueError, RuntimeError, error.URLError, json.JSONDecodeError) as exc:

@@ -16,6 +16,8 @@ on:
       - 'tests/test_new_speedtest.py'
       - 'debian-torrents-fetch.sh'
       - 'tests/test_debian_torrents_fetch.py'
+      - 'transmission_aria2_autoban.py'
+      - 'tests/test_transmission_aria2_autoban.py'
       - '.github/workflows/test.yml'
   pull_request:
     paths:
@@ -32,6 +34,8 @@ on:
       - 'tests/test_new_speedtest.py'
       - 'debian-torrents-fetch.sh'
       - 'tests/test_debian_torrents_fetch.py'
+      - 'transmission_aria2_autoban.py'
+      - 'tests/test_transmission_aria2_autoban.py'
       - '.github/workflows/test.yml'
 jobs:
   maintenance-shell-ubuntu:
@@ -108,3 +112,18 @@ jobs:
       - uses: actions/checkout@v4
       - run: dnf install -y python3
       - run: python3 tests/test_new_torrents.py -v
+  autoban-ubuntu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python3 tests/test_transmission_aria2_autoban.py -v
+  autoban-almalinux:
+    runs-on: ubuntu-latest
+    container: almalinux:10
+    steps:
+      - uses: actions/checkout@v4
+      - run: dnf install -y python3
+      - run: python3 tests/test_transmission_aria2_autoban.py -v

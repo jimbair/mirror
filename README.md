@@ -183,6 +183,14 @@ GitHub's release metadata lacks a plain version tag or a `sha256:` digest
 for the source tarball. A failed install attempts to restore a previously
 running service and still exits non-zero; installed files are not rolled back.
 
+`transmission_aria2_autoban.py` blocks peers whose self-reported client name
+or peer ID matches configured signatures (aria2, `-GT0003-`, and `-PC0200-` by
+default), escalating IPv6 offenders to their /64. It serves the blocklist from
+a temporary loopback listener and restores Transmission's previous blocklist
+URL afterwards, including on SIGTERM or SIGHUP. If an earlier run was killed
+before restoring, the next reload recognizes its own leftover URL and repairs
+it. See `--help` for options and state files.
+
 ## Tests and development
 
 Tests create temporary files and mock network access. They do not require
@@ -195,6 +203,7 @@ python3.11 -B tests/test_ipv6_stats.py -v
 python3.11 -B tests/test_transmission_upgrade.py -v
 python3.11 -B tests/test_new_speedtest.py -v
 python3.11 -B tests/test_debian_torrents_fetch.py -v
+python3.11 -B tests/test_transmission_aria2_autoban.py -v
 bash -n mirror-index.sh
 bash -n transmission-upgrade.sh
 bash -n new-speedtest.sh
@@ -208,6 +217,7 @@ Speedtest tests stub the CLI and exercise concurrent approvals, cancellation,
 interruptions, and publication failures using temporary logs.
 Torrent-fetch tests stub rsync and keep all downloads in temporary directories.
 Upgrade release-metadata tests need `jq`, which the script itself requires.
+Peer-blocking tests use a fake Transmission RPC and a loopback listener.
 Representative upstream snippets and their source URLs live in
 [tests/fixtures](tests/fixtures/README.md).
 See [AGENTS.md](AGENTS.md) for architecture invariants and contribution guidance.
