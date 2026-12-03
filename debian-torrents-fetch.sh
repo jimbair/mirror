@@ -13,6 +13,16 @@ rsync -am \
   --exclude='*' \
   rsync://cdimage.debian.org/debian-cd/ torrents_tree/ || exit 1
 
+# rsync can succeed without collecting anything, for example after an
+# upstream layout change or once the filter stops matching. That used to
+# end in a clean exit with an empty torrents/ directory. Fail instead and
+# keep the tree for inspection. This runs on a macOS laptop as well as
+# Linux, so stay within bash 3.2 and BSD find (which supports -quit).
+if [[ -z "$(find torrents_tree -type f -name '*.torrent' -print -quit)" ]]; then
+  echo "No .torrent files were collected from cdimage.debian.org" >&2
+  exit 4
+fi
+
 # Move torrent files into a single directory. With -exec ... \;, a failed
 # move is only a false predicate and find can still exit successfully.
 # The batched + form propagates command failures, retaining the source

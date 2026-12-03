@@ -38,10 +38,10 @@ exit "$FETCH_TEST_RSYNC_RESULT"
         command.write_text('#!/bin/sh\n' + body)
         command.chmod(0o755)
 
-    def _run(self, rsync_result=0):
+    def _run(self, rsync_result=0, fixture=None):
         env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.defpath,
                    FETCH_TEST_CALLS=str(self.calls),
-                   FETCH_TEST_FIXTURE=str(self.fixture),
+                   FETCH_TEST_FIXTURE=str(fixture or self.fixture),
                    FETCH_TEST_RSYNC_RESULT=str(rsync_result))
         return subprocess.run(['bash', str(SCRIPT)], cwd=self.work, env=env,
                               capture_output=True, text=True, timeout=5)
@@ -76,6 +76,18 @@ exit "$FETCH_TEST_RSYNC_RESULT"
         result = self._run(rsync_result=9)
         self.assertNotEqual(result.returncode, 0)
         self._assert_tree_retained()
+        self.assertEqual(list((self.work / 'torrents').iterdir()), [])
+
+    def test_empty_collection_fails_and_keeps_the_tree(self):
+        # A successful rsync that matched nothing used to exit 0 with an
+        # empty torrents/ directory and the tree already removed.
+        empty = self.root / 'empty'
+        (empty / 'amd64' / 'bt-cd').mkdir(parents=True)
+        (empty / 'amd64' / 'bt-cd' / 'SHA256SUMS').write_text('not a torrent')
+        result = self._run(fixture=empty)
+        self.assertEqual(result.returncode, 4, result.stderr)
+        self.assertIn('No .torrent files were collected', result.stderr)
+        self.assertTrue((self.work / 'torrents_tree').is_dir())
         self.assertEqual(list((self.work / 'torrents').iterdir()), [])
 
 

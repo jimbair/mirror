@@ -270,8 +270,12 @@ they live:
 ## Shell scripts
 
 - `debian-torrents-fetch.sh` — rsyncs all current Debian `.torrent` files;
-  run manually when a new Debian release drops. Failed setup, rsync, or moves
-  must exit non-zero and preserve any downloaded files for recovery. Tests
+  run manually when a new Debian release drops. It runs on the maintainer's
+  macOS laptop (in `~/Downloads`, cleared by hand once the torrents are
+  added), so keep it compatible with macOS `/bin/bash` 3.2, BSD utilities,
+  and openrsync, as well as Linux. Failed setup, rsync, or moves must exit
+  non-zero and preserve any downloaded files for recovery; collecting no
+  torrents at all also fails (exit 4) and keeps the tree. Tests
   in `tests/test_debian_torrents_fetch.py` use disposable working directories
   and a stubbed rsync; CI runs them on Ubuntu and AlmaLinux.
 - `new-speedtest.sh` — interactive; re-runs the speedtest and swaps
