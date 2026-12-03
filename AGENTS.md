@@ -267,8 +267,10 @@ they live:
   (replaces the system daemon); verify version and checksums before running
   it on a host. Abort failed directory setup, stale cleanup, extraction, or
   directory changes before building. Verify the installed client version
-  matches the requested release before reporting success. These paths and
-  service recovery are covered by
+  matches the requested release before reporting success. Release metadata
+  must yield a plain version tag and exactly one `sha256:` asset digest;
+  `jq -r` prints `null` for missing fields, so keep the `// empty` guards.
+  These paths and service recovery are covered by
   `tests/test_transmission_upgrade.py` with host commands stubbed in CI.
   A failed install or interruption attempts to restore a previously running
   service and still exits non-zero; this does not roll back installed files.

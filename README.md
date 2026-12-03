@@ -178,9 +178,10 @@ interruption also preserve it and clean up that session's temporary file.
 
 `transmission-upgrade.sh` verifies the release checksum, stops on source
 preparation failures, and requires the installed client version to match the
-requested release before reporting success. A failed install attempts to
-restore a previously running service and still exits non-zero; installed
-files are not rolled back.
+requested release before reporting success. It stops before downloading if
+GitHub's release metadata lacks a plain version tag or a `sha256:` digest
+for the source tarball. A failed install attempts to restore a previously
+running service and still exits non-zero; installed files are not rolled back.
 
 ## Tests and development
 
@@ -206,6 +207,7 @@ version checks, and service recovery without root or a real installation.
 Speedtest tests stub the CLI and exercise concurrent approvals, cancellation,
 interruptions, and publication failures using temporary logs.
 Torrent-fetch tests stub rsync and keep all downloads in temporary directories.
+Upgrade release-metadata tests need `jq`, which the script itself requires.
 Representative upstream snippets and their source URLs live in
 [tests/fixtures](tests/fixtures/README.md).
 See [AGENTS.md](AGENTS.md) for architecture invariants and contribution guidance.

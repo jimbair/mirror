@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Exercise upgrade preparation, verification, and service recovery safely."""
 
+import hashlib
 import io
+import json
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -10,6 +13,72 @@ from pathlib import Path
 
 
 SCRIPT = Path(__file__).resolve().parent.parent / 'transmission-upgrade.sh'
+
+
+@unittest.skipUnless(shutil.which('jq'), 'jq is a runtime requirement of the upgrade script')
+class TestReleaseMetadata(unittest.TestCase):
+    ASSET = 'transmission-4.1.4.tar.xz'
+    DIGEST = hashlib.sha256(b'disposable release').hexdigest()
+
+    def _run(self, function, response, *args):
+        if not isinstance(response, str):
+            response = json.dumps(response)
+        body = 'source "$1"; shift; "$@"'
+        return subprocess.run(
+            ['bash', '-c', body, 'upgrade-metadata-test', str(SCRIPT),
+             function, response, *args],
+            capture_output=True, text=True, timeout=5)
+
+    def _release(self, digest='sha256:' + DIGEST, name=ASSET):
+        asset = {'name': name}
+        if digest is not ...:
+            asset['digest'] = digest
+        return {'tag_name': '4.1.4', 'assets': [{'name': 'other.zip'}, asset]}
+
+    def test_release_version_accepts_a_plain_release_tag(self):
+        for tag in ('4.1.4', '3.00'):
+            with self.subTest(tag=tag):
+                result = self._run('release_version', {'tag_name': tag})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, tag + '\n')
+
+    def test_release_version_rejects_missing_or_unexpected_tags(self):
+        # jq -r renders a missing tag as "null"; that must not pass as a
+        # version, and the tag must stay safe to embed in the build path.
+        for response in ({}, {'tag_name': None}, {'tag_name': ''},
+                         {'tag_name': 'v4.1.4'}, {'tag_name': '4.1.4-beta.1'},
+                         {'tag_name': '../4.1'}, 'not json'):
+            with self.subTest(response=response):
+                result = self._run('release_version', response)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, '')
+
+    def test_release_digest_returns_the_sha256_hex(self):
+        result = self._run('release_digest', self._release(), self.ASSET)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, self.DIGEST + '\n')
+
+    def test_release_digest_rejects_unusable_metadata(self):
+        # Each of these previously produced a non-empty value (often "null")
+        # that could only fail later as a misleading checksum mismatch.
+        cases = {
+            'missing digest': self._release(digest=...),
+            'null digest': self._release(digest=None),
+            'other algorithm': self._release(digest='sha512:' + 'a' * 128),
+            'bare hex': self._release(digest=self.DIGEST),
+            'short hex': self._release(digest='sha256:abc123'),
+            'missing asset': self._release(name='transmission-4.1.3.tar.xz'),
+            'no assets': {'tag_name': '4.1.4'},
+            'duplicate assets': {'assets': [
+                {'name': self.ASSET, 'digest': 'sha256:' + self.DIGEST},
+                {'name': self.ASSET, 'digest': 'sha256:' + 'b' * 64}]},
+            'invalid json': 'not json',
+        }
+        for label, response in cases.items():
+            with self.subTest(label):
+                result = self._run('release_digest', response, self.ASSET)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, '')
 
 
 class TestUpgradePreparation(unittest.TestCase):

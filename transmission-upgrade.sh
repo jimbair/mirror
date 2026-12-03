@@ -20,6 +20,31 @@ installed_version() {
     grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' <<< "$output" | head -1
 }
 
+# jq -r prints the string "null" for a missing field, and "null" passes a
+# non-empty check. "// empty" makes absent metadata produce no output, so
+# these helpers fail instead of handing a placeholder to later steps.
+release_version() {
+    local version
+    version=$(jq -r '.tag_name // empty' <<< "$1") || return 1
+    # The tag names the build directory prepare_build removes and must compare
+    # equal to installed_version's output, so accept only that version shape.
+    [[ "$version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || return 1
+    printf '%s\n' "$version"
+}
+
+release_digest() {
+    local digest
+    # GitHub reports asset digests as "<algorithm>:<hex>". A missing digest
+    # used to reach the comparison as "null" and fail as a checksum mismatch
+    # that deleted the tarball and asked for a re-run, which could never pass.
+    # Require exactly one sha256 digest for the named asset.
+    digest=$(jq -r --arg name "$2" \
+        '[.assets[]? | select(.name == $name) | .digest // empty]
+         | if length == 1 then .[0] else empty end' <<< "$1") || return 1
+    [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+    printf '%s\n' "${digest#sha256:}"
+}
+
 prepare_build() {
     if [[ -d "$BUILD_DIR" ]]; then
         log "Source directory already exists; removing stale build: $BUILD_DIR"
@@ -96,8 +121,9 @@ install_build() {
     trap - EXIT HUP INT TERM
 }
 
-# Expose preparation, verification, and the install lifecycle to tests without
-# running root-only setup, network requests, builds, or installation on source.
+# Expose release parsing, preparation, verification, and the install lifecycle
+# to tests without running root-only setup, network requests, builds, or
+# installation on source.
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
     return
 fi
@@ -123,15 +149,13 @@ log "Checking GitHub for latest Transmission release..."
 API_RESPONSE=$(curl -fsSL "$GITHUB_API") || die "GitHub API request failed."
 
 # Check upstream for a new release
-LATEST_VERSION=$(echo "$API_RESPONSE" | jq -r '.tag_name')
-[[ -n "$LATEST_VERSION" ]] || die "Could not determine latest version from GitHub API."
+LATEST_VERSION=$(release_version "$API_RESPONSE") \
+    || die "Could not determine latest version from GitHub API (missing or unexpected tag_name)."
 log "Latest available version: $LATEST_VERSION"
 
 # Grab the checksum
-TARBALL_DIGEST=$(echo "$API_RESPONSE" \
-    | jq -r --arg name "transmission-${LATEST_VERSION}.tar.xz" \
-        '.assets[] | select(.name == $name) | .digest | ltrimstr("sha256:")')
-[[ -n "$TARBALL_DIGEST" ]] || die "Could not extract tarball digest from GitHub API."
+TARBALL_DIGEST=$(release_digest "$API_RESPONSE" "transmission-${LATEST_VERSION}.tar.xz") \
+    || die "GitHub API has no sha256 digest for transmission-${LATEST_VERSION}.tar.xz; refusing to download unverified source."
 
 # Check installed version
 INSTALLED_VERSION=""

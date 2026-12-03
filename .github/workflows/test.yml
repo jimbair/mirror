@@ -52,7 +52,9 @@ jobs:
     container: almalinux:10
     steps:
       - uses: actions/checkout@v4
-      - run: dnf install -y python3
+      # jq is a runtime requirement of transmission-upgrade.sh; its release
+      # metadata tests skip without it, so install it rather than lose them.
+      - run: dnf install -y python3 jq
       - run: bash -n transmission-upgrade.sh
       - run: bash -n new-speedtest.sh
       - run: bash -n debian-torrents-fetch.sh
