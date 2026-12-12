@@ -1,5 +1,7 @@
 # Mirror scripts
 
+[![Tests](https://github.com/jimbair/mirror/actions/workflows/test.yml/badge.svg)](https://github.com/jimbair/mirror/actions/workflows/test.yml)
+
 Scripts used to maintain the Linux torrent mirror at
 [mirror.tsue.net](https://mirror.tsue.net/). The production host runs AlmaLinux
 10 and Transmission. Deployment is manual: pushing this repository does not
