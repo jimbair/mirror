@@ -2,41 +2,9 @@ name: Tests
 
 on:
   push:
-    paths:
-      - 'new-torrents.py'
-      - 'tests/test_new_torrents.py'
-      - 'tests/fixtures/**'
-      - 'mirror-index.sh'
-      - 'tests/test_mirror_index.py'
-      - 'ipv6-stats.py'
-      - 'tests/test_ipv6_stats.py'
-      - 'transmission-upgrade.sh'
-      - 'tests/test_transmission_upgrade.py'
-      - 'new-speedtest.sh'
-      - 'tests/test_new_speedtest.py'
-      - 'debian-torrents-fetch.sh'
-      - 'tests/test_debian_torrents_fetch.py'
-      - 'transmission_aria2_autoban.py'
-      - 'tests/test_transmission_aria2_autoban.py'
-      - '.github/workflows/test.yml'
+    branches: [main]
   pull_request:
-    paths:
-      - 'new-torrents.py'
-      - 'tests/test_new_torrents.py'
-      - 'tests/fixtures/**'
-      - 'mirror-index.sh'
-      - 'tests/test_mirror_index.py'
-      - 'ipv6-stats.py'
-      - 'tests/test_ipv6_stats.py'
-      - 'transmission-upgrade.sh'
-      - 'tests/test_transmission_upgrade.py'
-      - 'new-speedtest.sh'
-      - 'tests/test_new_speedtest.py'
-      - 'debian-torrents-fetch.sh'
-      - 'tests/test_debian_torrents_fetch.py'
-      - 'transmission_aria2_autoban.py'
-      - 'tests/test_transmission_aria2_autoban.py'
-      - '.github/workflows/test.yml'
+  workflow_dispatch:
 jobs:
   maintenance-shell-ubuntu:
     runs-on: ubuntu-latest

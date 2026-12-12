@@ -20,5 +20,4 @@ whose blank dates rely on another row in the same release line. Fedora
 includes stable releases alongside a beta. Proxmox includes ARM64 and
 x86_64 downloads. CachyOS preserves HTML-entity-encoded Astro properties.
 
-Tests pad short extracts past the generic response-length check. Keep CI's
-`tests/fixtures/**` path filter when adding or refreshing fixture files.
+Tests pad short extracts past the generic response-length check.

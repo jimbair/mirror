@@ -47,9 +47,8 @@ bash -n new-speedtest.sh  # interactive helper syntax check
   hyphen in `new-torrents.py` rules out a plain import) — preserve that pattern
   if you add or rename test files.
 - CI (`.github/workflows/test.yml`) runs the suites on Ubuntu (Python 3.11)
-  and in an `almalinux:10` container, and only when the script/test/workflow
-  paths or `tests/fixtures/**` change. If you touch a script but not its test
-  file, update the workflow's `paths` list only if the relationship changes.
+  and in an `almalinux:10` container on every push to `main`, on pull
+  requests, and when started by hand (`workflow_dispatch`).
 - `new-torrents.py` does real network fetches and reads
   `/var/lib/transmission/Downloads` when run without mocked inputs; don't run
   the full checkers casually — tests are the safe way to exercise behavior.
@@ -201,8 +200,8 @@ The feature-addition recipe for `new-torrents.py`:
    rsync-based checkers, and an injected `now` clock for date logic.
    Call `main()` with an explicit `argv` list, never relying on `sys.argv`.
 7. If you add a *new* test file (rather than extending an existing one),
-   add its path to the `paths` filter in `.github/workflows/test.yml` and
-   give it a job; the existing test files are already covered.
+   give it a job in `.github/workflows/test.yml`; the existing test files
+   are already covered.
 
 Exit-code contract to preserve in any change: 0 = clean or self-update success,
 1 = alerts, operational/update errors, or lock held, 2 = usage error. `--help`
