@@ -72,7 +72,7 @@ main() {
   # files makes each rename atomic; copying from /tmp can expose empty or
   # partial HTML to nginx readers. Install cleanup before either allocation
   # so a failure creating the second temp cannot leak the first.
-  TMPH= TMPF=
+  TMPH='' TMPF=''
   trap 'rm -f -- "${TMPH}" "${TMPF}"' EXIT
   TMPH=$(/usr/bin/mktemp "${WEBROOT}/.theme/header.html.tmp.XXXXXX") || return 1
   TMPF=$(/usr/bin/mktemp "${WEBROOT}/.theme/footer.html.tmp.XXXXXX") || return 1
