@@ -1,6 +1,6 @@
 # Mirror scripts
 
-[![Tests](https://github.com/jimbair/mirror/actions/workflows/test.yml/badge.svg)](https://github.com/jimbair/mirror/actions/workflows/test.yml)
+[![ShellCheck](https://github.com/jimbair/mirror/actions/workflows/shellcheck.yml/badge.svg)](https://github.com/jimbair/mirror/actions/workflows/shellcheck.yml) [![Tests](https://github.com/jimbair/mirror/actions/workflows/test.yml/badge.svg)](https://github.com/jimbair/mirror/actions/workflows/test.yml)
 
 Scripts used to maintain the Linux torrent mirror at
 [mirror.tsue.net](https://mirror.tsue.net/). The production host runs AlmaLinux
@@ -218,9 +218,11 @@ bash -n mirror-index.sh
 bash -n transmission-upgrade.sh
 bash -n new-speedtest.sh
 bash -n debian-torrents-fetch.sh
+git ls-files -z '*.sh' | xargs -0 shellcheck
 ```
 
-CI runs the suites on Ubuntu and AlmaLinux 10. Upgrade tests use disposable
+CI runs the suites on Ubuntu and AlmaLinux 10, and ShellCheck 0.12.0 on the
+shell scripts; any ShellCheck finding fails CI. Upgrade tests use disposable
 sources and stub host commands to exercise preparation failures, installed
 version checks, and service recovery without root or a real installation.
 Speedtest tests stub the CLI and exercise concurrent approvals, cancellation,

@@ -29,6 +29,7 @@ python3 new-torrents.py mint  # just Mint; names are case-insensitive
 python3 new-torrents.py --update  # manual in-place self-update; -u also works
 bash -n mirror-index.sh  # index wrapper syntax check
 bash -n new-speedtest.sh  # interactive helper syntax check
+git ls-files -z '*.sh' | xargs -0 shellcheck  # the ShellCheck workflow's check
 ```
 
 - **macOS interpreters:** the system `python3` (Xcode Command Line
@@ -49,6 +50,9 @@ bash -n new-speedtest.sh  # interactive helper syntax check
 - CI (`.github/workflows/test.yml`) runs the suites on Ubuntu (Python 3.11)
   and in an `almalinux:10` container on every push to `main`, on pull
   requests, and when started by hand (`workflow_dispatch`).
+  `.github/workflows/shellcheck.yml` runs ShellCheck 0.12.0 on the shell
+  scripts on the same events. Any finding fails it, style notes included:
+  fix the code, or disable that one check with a comment saying why.
 - `new-torrents.py` does real network fetches and reads
   `/var/lib/transmission/Downloads` when run without mocked inputs; don't run
   the full checkers casually — tests are the safe way to exercise behavior.
