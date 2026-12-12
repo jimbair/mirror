@@ -28,6 +28,9 @@ main() {
   SPEEDTEST_TMP=$(/usr/bin/mktemp "${SPEEDTEST_LOG}.tmp.XXXXXX") || return 1
 
   # Check formatting/writes before presenting a candidate for acceptance.
+  # Keep sed (SC2001 suggests ${result//$'\r'/}): the tests make this
+  # step fail by stubbing sed, to check a partial candidate is discarded.
+  # shellcheck disable=SC2001
   sed 's/\r//g' <<< "${result}" > "${SPEEDTEST_TMP}" || return 1
   printf 'done!\n\nExisting:\n' || return 1
   if [[ -e "${SPEEDTEST_LOG}" ]]; then
