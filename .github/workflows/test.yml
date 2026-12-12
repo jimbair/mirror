@@ -9,7 +9,7 @@ jobs:
   maintenance-shell-ubuntu:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -23,7 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     container: almalinux:10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # jq is a runtime requirement of transmission-upgrade.sh; its release
       # metadata tests skip without it, so install it rather than lose them.
       - run: dnf install -y python3 jq
@@ -36,7 +36,7 @@ jobs:
   mirror-index-ubuntu:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -46,14 +46,14 @@ jobs:
     runs-on: ubuntu-latest
     container: almalinux:10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: dnf install -y python3
       - run: bash -n mirror-index.sh
       - run: python3 tests/test_mirror_index.py -v
   ipv6-stats-ubuntu:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -62,13 +62,13 @@ jobs:
     runs-on: ubuntu-latest
     container: almalinux:10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: dnf install -y python3
       - run: python3 tests/test_ipv6_stats.py -v
   new-torrents-ubuntu:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -77,13 +77,13 @@ jobs:
     runs-on: ubuntu-latest
     container: almalinux:10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: dnf install -y python3
       - run: python3 tests/test_new_torrents.py -v
   autoban-ubuntu:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -92,6 +92,6 @@ jobs:
     runs-on: ubuntu-latest
     container: almalinux:10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: dnf install -y python3
       - run: python3 tests/test_transmission_aria2_autoban.py -v
