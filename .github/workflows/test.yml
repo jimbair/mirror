@@ -33,6 +33,20 @@ jobs:
       - run: python3 tests/test_transmission_upgrade.py -v
       - run: python3 tests/test_new_speedtest.py -v
       - run: python3 tests/test_debian_torrents_fetch.py -v
+  # debian-torrents-fetch.sh also runs on the maintainer's Mac. Its tests
+  # run it with /bin/bash and the system's find, mkdir, mv and rm, which
+  # here are bash 3.2 and the BSD tools. They stub rsync, so openrsync
+  # isn't tested.
+  debian-torrents-fetch-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - run: /bin/bash --version | head -n 1
+      - run: /bin/bash -n debian-torrents-fetch.sh
+      - run: python3 tests/test_debian_torrents_fetch.py -v
   mirror-index-ubuntu:
     runs-on: ubuntu-latest
     steps:

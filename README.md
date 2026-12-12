@@ -227,7 +227,8 @@ sources and stub host commands to exercise preparation failures, installed
 version checks, and service recovery without root or a real installation.
 Speedtest tests stub the CLI and exercise concurrent approvals, cancellation,
 interruptions, and publication failures using temporary logs.
-Torrent-fetch tests stub rsync and keep all downloads in temporary directories.
+Torrent-fetch tests stub rsync and keep all downloads in temporary directories;
+CI also runs them on macOS, with its `/bin/bash` 3.2 and BSD tools.
 Upgrade release-metadata tests need `jq`, which the script itself requires.
 Peer-blocking tests use a fake Transmission RPC and a loopback listener.
 Representative upstream snippets and their source URLs live in

@@ -48,8 +48,9 @@ git ls-files -z '*.sh' | xargs -0 shellcheck  # the ShellCheck workflow's check
   hyphen in `new-torrents.py` rules out a plain import) — preserve that pattern
   if you add or rename test files.
 - CI (`.github/workflows/test.yml`) runs the suites on Ubuntu (Python 3.11)
-  and in an `almalinux:10` container on every push to `main`, on pull
-  requests, and when started by hand (`workflow_dispatch`).
+  and in an `almalinux:10` container, and the torrent-fetch tests on macOS
+  too, on every push to `main`, on pull requests, and when started by hand
+  (`workflow_dispatch`).
   `.github/workflows/shellcheck.yml` runs ShellCheck 0.12.0 on the shell
   scripts on the same events. Any finding fails it, style notes included:
   fix the code, or disable that one check with a comment saying why.
@@ -280,7 +281,8 @@ they live:
   non-zero and preserve any downloaded files for recovery; collecting no
   torrents at all also fails (exit 4) and keeps the tree. Tests
   in `tests/test_debian_torrents_fetch.py` use disposable working directories
-  and a stubbed rsync; CI runs them on Ubuntu and AlmaLinux.
+  and a stubbed rsync; CI runs them on Ubuntu, AlmaLinux and macOS, so they
+  check `/bin/bash` 3.2 and the BSD utilities, but not openrsync.
 - `new-speedtest.sh` — interactive; re-runs the speedtest and swaps
   `/home/jim/log/speedtest.log` only if you accept its displayed candidate.
   Stage each session uniquely beside the log, check writes and previews,
