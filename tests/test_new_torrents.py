@@ -26,6 +26,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -52,7 +53,8 @@ spec.loader.exec_module(nt)
 _PAD = ' ' * 300
 
 
-def make_checker(cls, iso_dir, known_torrents=(), failures=None, display=None):
+def make_checker(cls, iso_dir, known_torrents=(), failures=None, display=None,
+                 errored_torrents=()):
     """Construct a checker with a real FailureTracker backed by a temp file."""
     if failures is None:
         fd = tempfile.NamedTemporaryFile(suffix='.json', delete=False)
@@ -68,7 +70,8 @@ def make_checker(cls, iso_dir, known_torrents=(), failures=None, display=None):
     # Iterable fixtures represent full names, including embedded whitespace.
     if isinstance(known_torrents, str):
         known_torrents = known_torrents.split()
-    checker = cls(iso_dir, frozenset(known_torrents), failures, display)
+    checker = cls(iso_dir, frozenset(known_torrents), failures, display,
+                  errored_torrents=errored_torrents)
     # Both support caches default to the host's ~/.config/new-torrents/.
     # Redirect them here so a test that forgets can never read or
     # overwrite real state (Ubuntu's mtime also drives its DOWN alerts).
@@ -147,7 +150,8 @@ class TestTransmissionInventory(unittest.TestCase):
         expected = frozenset(row['name'] for row in rows)
         for modern in (False, True):
             with self.subTest(modern=modern):
-                names = nt._parse_transmission_names(json.dumps(self.reply(rows, modern)))
+                names = nt._parse_transmission_inventory(
+                    json.dumps(self.reply(rows, modern))).names
                 self.assertIsInstance(names, frozenset)
                 self.assertEqual(names, expected)
                 self.assertNotIn('unrelated.iso', names)
@@ -155,8 +159,62 @@ class TestTransmissionInventory(unittest.TestCase):
     def test_empty_inventory_is_valid_in_both_envelopes(self):
         for modern in (False, True):
             with self.subTest(modern=modern):
-                self.assertEqual(nt._parse_transmission_names(
-                    json.dumps(self.reply([], modern))), frozenset())
+                self.assertEqual(nt._parse_transmission_inventory(
+                    json.dumps(self.reply([], modern))),
+                    nt.TransmissionInventory(frozenset(), ()))
+
+    @staticmethod
+    def row(name, error=0, message='', modern=True):
+        """A --list row as 4.1 sends it: the message is error_string in
+        the JSON-RPC 2.0 envelope and errorString in the legacy one
+        (libtransmission/api-compat.cc)."""
+        return {'name': name, 'error': error,
+                ('error_string' if modern else 'errorString'): message}
+
+    def test_error_state_is_read_in_each_envelopes_spelling(self):
+        refusal = 'Requested download is not authorized for use with this tracker.'
+        for modern in (False, True):
+            with self.subTest(modern=modern):
+                rows = [self.row('refused.iso', 2, refusal, modern),
+                        self.row('missing files.iso', 3, 'No data found!', modern),
+                        self.row('clean.iso', 0, '', modern),
+                        self.row('warned.iso', 1, 'announce slower', modern)]
+                inventory = nt._parse_transmission_inventory(
+                    json.dumps(self.reply(rows, modern)))
+                self.assertEqual(inventory.names, frozenset(
+                    {'refused.iso', 'missing files.iso', 'clean.iso', 'warned.iso'}))
+                # Clean rows stay out; the rest keep their exact text, sorted.
+                self.assertEqual(inventory.errored, (
+                    nt.ErroredTorrent('missing files.iso', 3, 'No data found!'),
+                    nt.ErroredTorrent('refused.iso', 2, refusal),
+                    nt.ErroredTorrent('warned.iso', 1, 'announce slower'),
+                ))
+
+    def test_unreadable_error_state_keeps_names_but_is_never_clean(self):
+        """--list requests both error fields for every torrent. A row
+        without them, or with values Transmission never sends, makes the
+        error state unknown: reading it as "no error" would end every
+        refusal streak, while rejecting the inventory would stop the
+        distro checks over a field only TrackerChecker uses."""
+        bad_rows = [
+            {'name': 'x.iso'},
+            {'name': 'x.iso', 'error': 0},
+            {'name': 'x.iso', 'error_string': ''},
+            {'name': 'x.iso', 'error': None, 'error_string': ''},
+            {'name': 'x.iso', 'error': '2', 'error_string': 'refused'},
+            {'name': 'x.iso', 'error': True, 'error_string': 'refused'},
+            {'name': 'x.iso', 'error': 2.0, 'error_string': 'refused'},
+            {'name': 'x.iso', 'error': -1, 'error_string': ''},
+            {'name': 'x.iso', 'error': 4, 'error_string': 'a code from the future'},
+            {'name': 'x.iso', 'error': 2, 'error_string': None},
+            {'name': 'x.iso', 'error': 2, 'error_string': ['refused']},
+        ]
+        for bad in bad_rows:
+            with self.subTest(row=bad):
+                inventory = nt._parse_transmission_inventory(json.dumps(
+                    self.reply([self.row('ok.iso', 2, 'refused'), bad])))
+                self.assertEqual(inventory.names, frozenset({'ok.iso', 'x.iso'}))
+                self.assertIsNone(inventory.errored)
 
     def test_invalid_json_and_rpc_envelopes_are_rejected(self):
         replies = [
@@ -171,7 +229,7 @@ class TestTransmissionInventory(unittest.TestCase):
         ]
         for reply in replies:
             with self.subTest(reply=reply), self.assertRaises(ValueError):
-                nt._parse_transmission_names(reply)
+                nt._parse_transmission_inventory(reply)
 
     def test_incomplete_inventory_is_rejected_instead_of_partially_used(self):
         malformed = [
@@ -186,13 +244,14 @@ class TestTransmissionInventory(unittest.TestCase):
                 reply = ({'jsonrpc': '2.0', 'result': arguments} if modern else
                          {'result': 'success', 'arguments': arguments})
                 with self.subTest(reply=reply), self.assertRaises(ValueError):
-                    nt._parse_transmission_names(json.dumps(reply))
+                    nt._parse_transmission_inventory(json.dumps(reply))
 
     def test_load_runs_one_read_only_json_query_with_a_timeout(self):
-        reply = json.dumps(self.reply([{'name': 'arch.iso'}]))
+        reply = json.dumps(self.reply([self.row('arch.iso')]))
         with patch('subprocess.run', return_value=subprocess.CompletedProcess(
                 [], 0, stdout=reply, stderr='')) as run:
-            self.assertEqual(nt._load_transmission_names(), frozenset({'arch.iso'}))
+            self.assertEqual(nt._load_transmission_inventory(),
+                             nt.TransmissionInventory(frozenset({'arch.iso'}), ()))
         run.assert_called_once_with(
             [nt.TRANSMISSION_REMOTE, '--json', '--list'],
             capture_output=True, text=True, encoding='utf-8',
@@ -203,7 +262,7 @@ class TestTransmissionInventory(unittest.TestCase):
         with patch('subprocess.run', return_value=subprocess.CompletedProcess(
                 [], 17, stdout=reply, stderr='Connection refused\nadditional detail')):
             with self.assertRaisesRegex(ValueError, 'exit 17: Connection refused'):
-                nt._load_transmission_names()
+                nt._load_transmission_inventory()
 
     def test_rpc_error_with_exit_zero_is_rejected(self):
         for reply in ({'result': 'permission denied', 'arguments': {}},
@@ -211,7 +270,7 @@ class TestTransmissionInventory(unittest.TestCase):
             with self.subTest(reply=reply), patch('subprocess.run', return_value=
                     subprocess.CompletedProcess([], 0, stdout=json.dumps(reply), stderr='')):
                 with self.assertRaisesRegex(ValueError, 'permission denied'):
-                    nt._load_transmission_names()
+                    nt._load_transmission_inventory()
 
 
 class TestFailureTracker(unittest.TestCase):
@@ -357,6 +416,58 @@ class TestFailureTracker(unittest.TestCase):
         t.save()
         self.assertEqual(json.loads(self.path.read_text()), {'svc': 2})
         self.assertFalse((self.path.parent / (self.path.name + '.tmp')).exists())
+
+    def test_names_returns_a_snapshot_of_one_prefix(self):
+        t = self._tracker()
+        for name in ('Tracker:a.iso', 'Tracker:b c.iso', 'Fedora', 'Trackerless'):
+            t.increment(name)
+        names = t.names('Tracker:')
+        self.assertEqual(sorted(names), ['Tracker:a.iso', 'Tracker:b c.iso'])
+        for name in names:  # clearing what it listed must not disturb the listing
+            t.clear(name)
+        self.assertEqual(t.names('Tracker:'), [])
+        self.assertEqual(sorted(t.names('')), ['Fedora', 'Trackerless'])
+
+    def test_names_is_safe_while_other_threads_add_and_clear_counters(self):
+        """TrackerChecker lists its counters while the distro checkers
+        update theirs. With the lock removed, this test fails on
+        "dictionary changed size during iteration"."""
+        t = self._tracker()
+        for i in range(2000):
+            t.increment(f'Tracker:{i}.iso')
+        stop = threading.Event()
+        errors = []
+
+        def churn():
+            i = 0
+            while not stop.is_set():
+                t.increment(f'Linux-Mint-{i}')
+                t.clear(f'Linux-Mint-{i}')
+                i += 1
+
+        def list_counters():
+            try:
+                for _ in range(300):
+                    self.assertEqual(len(t.names('Tracker:')), 2000)
+            except Exception as e:  # reported on the main thread below
+                errors.append(e)
+            finally:
+                stop.set()
+
+        interval = sys.getswitchinterval()
+        sys.setswitchinterval(1e-6)  # switch threads as often as possible
+        try:
+            threads = [threading.Thread(target=churn),
+                       threading.Thread(target=list_counters)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=30)
+        finally:
+            sys.setswitchinterval(interval)
+            stop.set()
+        self.assertEqual(errors, [])
+        self.assertFalse(any(thread.is_alive() for thread in threads))
 
 
 class _FakeTTY(io.StringIO):
@@ -3721,6 +3832,158 @@ class TestDebianChecker(unittest.TestCase):
         self.assertIn('MALFORMED:Debian-Tracker', updates)
 
 
+class TestTrackerChecker(unittest.TestCase):
+    """Refusal streaks counted from Transmission's per-torrent error."""
+
+    NAME = 'Fedora-Security-Live-x86_64-45'
+    # opentracker's answer for an info hash missing from its whitelist, which
+    # Fedora's tracker gave for its 45 x86_64 Labs torrents in 2026-12.
+    REFUSAL = 'Requested download is not authorized for use with this tracker.'
+    TRANSIENT = (
+        'Tracker HTTP response 500 (Internal Server Error)',
+        'Tracker HTTP response 502 (Bad Gateway)',
+        'Tracker HTTP response 503 (Service Unavailable)',
+        'Tracker HTTP response 504 (Gateway Timeout)',
+        'Tracker HTTP response 429 (Too Many Requests)',
+        'Tracker HTTP response 408 (Request Timeout)',
+    )
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.state = self.tmp / 'failures.json'
+
+    def _run(self, *errored):
+        """One hourly run: load the counters, check this snapshot's
+        (name, code, message) rows, save. None stands for an unreadable
+        error state."""
+        failures = nt.FailureTracker(self.state, nt.FAIL_THRESHOLD)
+        rows = (None if errored == (None,) else
+                tuple(sorted(nt.ErroredTorrent(*row) for row in errored)))
+        c = make_checker(nt.TrackerChecker, self.tmp, failures=failures,
+                         errored_torrents=rows)
+        c.check()
+        failures.save()
+        return c.updates
+
+    def _count(self, name=NAME):
+        return nt.FailureTracker(self.state, nt.FAIL_THRESHOLD).count(f'Tracker:{name}')
+
+    def _alert(self, runs, name=NAME, reason=REFUSAL):
+        return f'TRACKER:{name}: {reason} ({runs} consecutive runs)'
+
+    def test_refusal_alerts_from_the_third_consecutive_run(self):
+        refused = (self.NAME, 2, self.REFUSAL)
+        self.assertEqual(self._run(refused), set())
+        self.assertEqual(self._run(refused), set())
+        self.assertEqual(self._run(refused), {self._alert(3)})
+        # Repeats every run until the condition clears, with the count.
+        self.assertEqual(self._run(refused), {self._alert(4)})
+
+    def test_transient_answers_neither_count_nor_reset_a_streak(self):
+        for message in self.TRANSIENT:
+            with self.subTest(message=message):
+                self.state.unlink(missing_ok=True)
+                # Alone, a transient answer never alerts or even counts.
+                for _ in range(5):
+                    self.assertEqual(self._run((self.NAME, 2, message)), set())
+                self.assertEqual(self._count(), 0)
+                self._run((self.NAME, 2, self.REFUSAL))
+                self._run((self.NAME, 2, self.REFUSAL))
+                for _ in range(5):
+                    self.assertEqual(self._run((self.NAME, 2, message)), set())
+                self.assertEqual(self._count(), 2)
+                self.assertEqual(self._run((self.NAME, 2, self.REFUSAL)),
+                                 {self._alert(3)})
+
+    def test_a_local_error_holds_the_streak(self):
+        """A local error stops the torrent, so Transmission stops
+        announcing it: no news about the tracker either way."""
+        self._run((self.NAME, 2, self.REFUSAL))
+        self._run((self.NAME, 2, self.REFUSAL))
+        self.assertEqual(self._run((self.NAME, 3, 'No data found!')), set())
+        self.assertEqual(self._count(), 2)
+        self.assertEqual(self._run((self.NAME, 2, self.REFUSAL)), {self._alert(3)})
+
+    def test_clean_announce_or_warning_ends_the_streak(self):
+        """No error, or only a warning (which comes with a successful
+        announce), means the tracker accepted the torrent."""
+        for clean in ((), ((self.NAME, 1, 'announce interval too short'),)):
+            with self.subTest(clean=clean):
+                self.state.unlink(missing_ok=True)
+                self._run((self.NAME, 2, self.REFUSAL))
+                self._run((self.NAME, 2, self.REFUSAL))
+                self.assertEqual(self._run(*clean), set())
+                self.assertEqual(self._count(), 0)
+                self._run((self.NAME, 2, self.REFUSAL))
+                self.assertEqual(self._run((self.NAME, 2, self.REFUSAL)), set())
+
+    def test_removed_torrent_streak_is_dropped_and_distro_counters_are_kept(self):
+        self.state.write_text(json.dumps({
+            'Fedora': 2, 'Linux-Mint-21.3': 1, 'Tracker:gone.iso': 2,
+            f'Tracker:{self.NAME}': 1,
+        }))
+        self.assertEqual(self._run((self.NAME, 2, self.REFUSAL)), set())
+        self.assertEqual(json.loads(self.state.read_text()), {
+            'Fedora': 2, 'Linux-Mint-21.3': 1, f'Tracker:{self.NAME}': 2,
+        })
+
+    def test_client_errors_and_tracker_reasons_count_as_refusals(self):
+        """Only overload and outage statuses are transient. A tracker that
+        moved (404) or refuses us (403), and any reason it words itself,
+        including the UDP failure texts, keep counting."""
+        for message in ('Tracker HTTP response 404 (Not Found)',
+                        'Tracker HTTP response 403 (Forbidden)',
+                        'Tracker HTTP response 410 (Gone)',
+                        'Unregistered torrent',
+                        'Service temporarily unavailable (503)',
+                        'Unknown error', 'IPv4 connection failed'):
+            with self.subTest(message=message):
+                self.state.unlink(missing_ok=True)
+                self._run((self.NAME, 2, message))
+                self._run((self.NAME, 2, message))
+                self.assertEqual(self._run((self.NAME, 2, message)),
+                                 {self._alert(3, reason=message)})
+
+    def test_alert_is_one_bounded_line(self):
+        """The reason is the tracker's own text and the name comes from a
+        .torrent: neither may split the alert or reach the terminal raw."""
+        name = 'odd\nname\x1b.iso'
+        message = 'denied\r\nNEW:injected\t\x1b[31m' + 'x' * 1000
+        for _ in range(3):
+            updates = self._run((name, 2, message))
+        (alert,) = updates
+        self.assertEqual(len(alert.splitlines()), 1)
+        self.assertNotIn('\x1b', alert)
+        self.assertTrue(alert.startswith(
+            'TRACKER:odd\\nname\\x1b.iso: denied NEW:injected \\x1b[31mxxx'), alert)
+        self.assertTrue(alert.endswith(' (3 consecutive runs)'), alert)
+        reason = alert.removeprefix('TRACKER:odd\\nname\\x1b.iso: ')
+        self.assertEqual(len(reason.removesuffix(' (3 consecutive runs)')), 200)
+
+    def test_empty_reason_is_still_reported(self):
+        for _ in range(3):
+            updates = self._run((self.NAME, 2, ''))
+        self.assertEqual(updates, {self._alert(3, reason='no reason given')})
+
+    def test_unreadable_error_state_alerts_malformed_and_keeps_streaks(self):
+        self._run((self.NAME, 2, self.REFUSAL))
+        self._run((self.NAME, 2, self.REFUSAL))
+        self.assertEqual(self._run(None), {'MALFORMED:Transmission-errors'})
+        self.assertEqual(self._count(), 2)
+        self.assertEqual(self._run((self.NAME, 2, self.REFUSAL)), {self._alert(3)})
+
+    def test_same_name_counts_once_per_run(self):
+        """Two torrents can share a name; the streak is per name and per
+        run, and a refusal outweighs a sibling's inconclusive state."""
+        rows = ((self.NAME, 2, self.REFUSAL), (self.NAME, 2, self.TRANSIENT[2]),
+                (self.NAME, 3, 'No data found!'))
+        self._run(*rows)
+        self._run(*rows)
+        self.assertEqual(self._count(), 2)
+        self.assertEqual(self._run(*rows), {self._alert(3)})
+
+
 # main() guard tests
 
 class TestMain(unittest.TestCase):
@@ -3926,13 +4189,17 @@ class TestMain(unittest.TestCase):
     def test_one_inventory_query_supplies_the_same_snapshot_to_all_checkers(self):
         self.iso_dir.mkdir()
         names = ('arch.iso', 'Fedora shared directory', 'image<&>é.iso')
+        refusal = 'Requested download is not authorized for use with this tracker.'
         self.query.return_value.stdout = json.dumps({
-            'jsonrpc': '2.0', 'result': {'torrents': [{'name': name} for name in names]},
+            'jsonrpc': '2.0', 'result': {'torrents': [
+                {'name': name, 'error': 2 if name == names[1] else 0,
+                 'error_string': refusal if name == names[1] else ''}
+                for name in names]},
         })
         snapshots = []
 
         def check(c):
-            snapshots.append(c._known_torrents)
+            snapshots.append((c._known_torrents, c._errored_torrents))
             c.check_iso(names[0])
             c.check_dir(names[1])
             c.check_iso(names[2])
@@ -3947,9 +4214,38 @@ class TestMain(unittest.TestCase):
                 p.stop()
         self.query.assert_called_once()
         self.assertEqual(len(snapshots), len(nt.CHECKERS))
-        self.assertEqual(snapshots[0], frozenset(names))
-        self.assertTrue(all(snapshot is snapshots[0] for snapshot in snapshots))
+        self.assertEqual(snapshots[0], (
+            frozenset(names), (nt.ErroredTorrent(names[1], 2, refusal),)))
+        self.assertTrue(all(known is snapshots[0][0] and errored is snapshots[0][1]
+                            for known, errored in snapshots))
         self.assertFalse((self.iso_dir / 'status.txt').exists())
+
+    def test_tracker_refusal_alerts_through_main_on_the_third_run(self):
+        """End to end, in the legacy envelope's spelling: the refusal is
+        counted in the failures file across runs, alerts on the third,
+        and stops once the torrent announces cleanly again."""
+        self.iso_dir.mkdir()
+        name = 'Fedora-Scientific_KDE-Live-x86_64-45'
+        refusal = 'Requested download is not authorized for use with this tracker.'
+
+        def inventory(error, message):
+            return json.dumps({'result': 'success', 'arguments': {'torrents': [
+                {'name': name, 'error': error, 'errorString': message},
+                {'name': 'arch.iso', 'error': 0, 'errorString': ''},
+            ]}})
+
+        outputs = []
+        for error, message in ((2, refusal),) * 3 + ((0, ''),):
+            self.query.return_value.stdout = inventory(error, message)
+            out = io.StringIO()
+            with patch('sys.stdout', out):
+                outputs.append((self._run_main(argv=['tracker']), out.getvalue()))
+        self.assertEqual(outputs, [
+            (0, ''), (0, ''),
+            (1, f'TRACKER:{name}: {refusal} (3 consecutive runs)\n'),
+            (0, ''),
+        ])
+        self.assertEqual(json.loads((self.tmp / 'failures.json').read_text()), {})
 
     def test_missing_rsync_returns_1(self):
         """When rsync is not installed, main() bails out and returns 1."""
@@ -4142,6 +4438,14 @@ class TestMain(unittest.TestCase):
         self.assertIn('DOWN:<domain>', out)
         self.assertIn('consecutive-failure count', out)
 
+    def test_help_documents_tracker_alert_form(self):
+        buf = io.StringIO()
+        with patch('sys.stdout', buf), self.assertRaises(SystemExit):
+            nt._parse_args(['--help'])
+        out = buf.getvalue()
+        self.assertIn('TRACKER:<name>', out)
+        self.assertIn('HTTP 5xx, 429 and 408 answers', out)
+
     def test_unknown_checker_name_is_usage_error_before_lock(self):
         """An unknown checker name is a usage error (exit 2, valid
         selectors listed) and must be rejected before the lock is
@@ -4225,7 +4529,7 @@ class TestSelfUpdate(unittest.TestCase):
             LOCK_FILE=self.root / 'state' / 'lock',
             FAIL_FILE=self.root / 'state' / 'failures.json',
             ISO_DIR=self.root / 'missing-downloads'))
-        self.enterContext(patch.object(nt, '_load_transmission_names',
+        self.enterContext(patch.object(nt, '_load_transmission_inventory',
             side_effect=AssertionError('self-update must not query Transmission')))
 
     def response(self, source=None, length=None):

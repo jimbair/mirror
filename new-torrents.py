@@ -89,8 +89,45 @@ class StaleResponseError(ValueError):
     Checker._STALE_IS_FAILURE_NAMES)."""
 
 
-def _parse_transmission_names(output: str) -> frozenset[str]:
-    """Validate a complete RPC inventory and retain exact torrent names."""
+class ErroredTorrent(NamedTuple):
+    """A torrent whose Transmission error field is set: the code (see
+    _TORRENT_ERROR_CODES) and Transmission's message, which for a
+    tracker error is the tracker's own answer exactly as received."""
+    name: str
+    code: int
+    message: str
+
+
+class TransmissionInventory(NamedTuple):
+    """One validated snapshot of the daemon's torrent list, shared
+    read-only by every checker thread."""
+    # Exact names of every torrent, whatever its status.
+    names: frozenset[str]
+    # Torrents with a non-zero error code, sorted. None when any row's
+    # error fields were missing or invalid: the names stay usable, but an
+    # unreadable error must never pass for "no error" (TrackerChecker
+    # would retire every refusal it is counting).
+    errored: tuple[ErroredTorrent, ...] | None
+
+
+# Transmission's tr_stat_errtype (libtransmission/transmission.h):
+# 0 no error, 1 tracker warning, 2 tracker error, 3 local error.
+_TORRENT_ERROR_CODES = frozenset({0, 1, 2, 3})
+
+
+def _printable(text: str) -> str:
+    """Backslash-escape every non-printable character (line breaks, tabs,
+    ESC and the like). Alerts are one per line, and some of their text
+    comes from remote trackers that could otherwise split a line or send
+    escape sequences to the terminal. Spaces and printable Unicode stay
+    as they are, so a torrent name remains recognizable."""
+    return ''.join(ch if ch.isprintable() else ch.encode('unicode_escape').decode('ascii')
+                   for ch in text)
+
+
+def _parse_transmission_inventory(output: str) -> TransmissionInventory:
+    """Validate a complete RPC inventory: exact torrent names, plus the
+    error state --list returns for each torrent."""
     reply = json.loads(output)
     if not isinstance(reply, dict):
         raise ValueError('expected a Transmission RPC response object')
@@ -117,6 +154,8 @@ def _parse_transmission_names(output: str) -> frozenset[str]:
         raise ValueError('Transmission RPC response has no valid torrents list')
 
     names = set()
+    errored = []
+    errors_readable = True
     for torrent in arguments['torrents']:
         if (not isinstance(torrent, dict)
                 or not isinstance(torrent.get('name'), str) or not torrent['name']):
@@ -124,12 +163,26 @@ def _parse_transmission_names(output: str) -> frozenset[str]:
             # would manufacture NEW/ORPHAN alerts from an incomplete list.
             raise ValueError('Transmission RPC inventory contains an invalid torrent name')
         names.add(torrent['name'])
+        # --list requests error and its message for every torrent. The
+        # JSON-RPC 2.0 envelope spells the message error_string and the
+        # legacy envelope errorString (libtransmission/api-compat.cc).
+        # Error fields only feed TrackerChecker, so a bad one does not
+        # invalidate the names the distro checkers compare against; it
+        # makes the error state unknown instead, never "no error".
+        code = torrent.get('error')
+        message = torrent.get('error_string', torrent.get('errorString'))
+        if (not isinstance(code, int) or isinstance(code, bool)
+                or code not in _TORRENT_ERROR_CODES or not isinstance(message, str)):
+            errors_readable = False
+        elif code:
+            errored.append(ErroredTorrent(torrent['name'], code, message))
     # An empty list is a valid inventory. Preserve spaces, Unicode and HTML
     # characters in names, and share one immutable snapshot across threads.
-    return frozenset(names)
+    return TransmissionInventory(
+        frozenset(names), tuple(sorted(errored)) if errors_readable else None)
 
 
-def _load_transmission_names() -> frozenset[str]:
+def _load_transmission_inventory() -> TransmissionInventory:
     """Take one live inventory snapshot without writing any shared files."""
     result = subprocess.run(
         [TRANSMISSION_REMOTE, '--json', '--list'],
@@ -139,7 +192,7 @@ def _load_transmission_names() -> frozenset[str]:
     if result.returncode != 0:
         detail = ' '.join(result.stderr.split())[:200] or 'no stderr output'
         raise ValueError(f'transmission-remote exit {result.returncode}: {detail}')
-    return _parse_transmission_names(result.stdout)
+    return _parse_transmission_inventory(result.stdout)
 
 
 class FailureTracker:
@@ -151,39 +204,54 @@ class FailureTracker:
     disk writes on clean runs. Surviving reboots prevents a reboot from silently
     resetting an ongoing outage counter.
 
-    Thread-safety: unsynchronized by design -- every counter name belongs
-    to exactly one checker thread (Mint owns Linux-Mint/-VERSION/-Supported,
-    Ubuntu owns Ubuntu/Ubuntu-EOL, the rest own their distro name), so no
-    two threads ever touch the same key, and save() runs once on the main
-    thread after the executor drains. If a future checker ever shares a
-    fetch-failure name with another thread, wrap
-    increment/clear/at_threshold in a lock first.
+    Thread-safety: every counter name belongs to exactly one checker
+    thread (Mint owns Linux-Mint/-VERSION/-Supported, Ubuntu owns
+    Ubuntu/Ubuntu-EOL, TrackerChecker owns every "Tracker:" name, the
+    rest own their distro name), so no two threads ever update the same
+    counter, and save() runs once on the main thread after the executor
+    drains. The lock exists for names(): TrackerChecker lists its own
+    counters to retire the ones for recovered or removed torrents, and
+    iterating the shared dict while another thread adds or deletes its
+    key raises RuntimeError. It makes each call atomic, not a sequence
+    of calls: a counter shared between threads would still need its
+    increment and threshold check done as one locked step.
     """
 
     def __init__(self, path: Path, threshold: int) -> None:
-        self._path      = path         # noqa: E221
-        self._threshold = threshold    # noqa: E221
-        self._counts    = self._load() # noqa: E221
-        self._dirty     = False        # noqa: E221
+        self._path      = path              # noqa: E221
+        self._threshold = threshold         # noqa: E221
+        self._lock      = threading.Lock()  # noqa: E221
+        self._counts    = self._load()      # noqa: E221
+        self._dirty     = False             # noqa: E221
 
     def increment(self, name: str) -> None:
         """Increment the failure counter for name."""
-        self._counts[name] = self._counts.get(name, 0) + 1
-        self._dirty = True
+        with self._lock:
+            self._counts[name] = self._counts.get(name, 0) + 1
+            self._dirty = True
 
     def clear(self, name: str) -> None:
         """Remove the failure counter for name if one exists."""
-        if name in self._counts:
-            del self._counts[name]
-            self._dirty = True
+        with self._lock:
+            if name in self._counts:
+                del self._counts[name]
+                self._dirty = True
 
     def at_threshold(self, name: str) -> bool:
         """Return True if name has reached the alert threshold."""
-        return self._counts.get(name, 0) >= self._threshold
+        with self._lock:
+            return self._counts.get(name, 0) >= self._threshold
 
     def count(self, name: str) -> int:
         """Return the current consecutive-failure count for name."""
-        return self._counts.get(name, 0)
+        with self._lock:
+            return self._counts.get(name, 0)
+
+    def names(self, prefix: str) -> list[str]:
+        """Return a snapshot of the counter names that start with prefix,
+        safe to iterate while counters are added or cleared."""
+        with self._lock:
+            return [name for name in self._counts if name.startswith(prefix)]
 
     def save(self) -> None:
         """Write counts to disk if they changed. Called once after all
@@ -192,11 +260,13 @@ class FailureTracker:
         a truncated JSON file that _load() silently discards, wiping the
         very outage counters this file exists to preserve.
         """
-        if not self._dirty:
-            return
+        with self._lock:
+            if not self._dirty:
+                return
+            payload = json.dumps(self._counts, indent=2)
         self._path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self._path.with_name(self._path.name + '.tmp')
-        tmp.write_text(json.dumps(self._counts, indent=2))
+        tmp.write_text(payload)
         os.replace(tmp, self._path)
 
     # Internal
@@ -440,12 +510,16 @@ class Checker(ABC):
 
     def __init__(self, iso_dir: Path, known_torrents: frozenset[str],
                  failures: FailureTracker,
-                 display: 'StatusDisplay | None' = None) -> None:
+                 display: 'StatusDisplay | None' = None, *,
+                 errored_torrents: tuple[ErroredTorrent, ...] | None = ()) -> None:
         self.iso_dir = iso_dir
         # All checker threads receive the same immutable snapshot, queried
         # before the executor starts. Membership stays O(1) even for Debian's
         # hundreds of checks, without another daemon call per artifact.
         self._known_torrents = known_torrents
+        # The same snapshot's error rows (TransmissionInventory.errored);
+        # only TrackerChecker reads them.
+        self._errored_torrents = errored_torrents
         self.updates: set[str] = set()
         self._page: str = ''
         self._failures = failures
@@ -2308,6 +2382,117 @@ class DebianChecker(Checker):
             self.alert(f'STALE:Debian-{ver}')
 
 
+#######################
+# TRANSMISSION HEALTH #
+#######################
+
+class TrackerChecker(Checker):
+    """Transmission — torrents their tracker keeps refusing, such as "not authorized"; transient HTTP 5xx, 429 and 408 answers are ignored.
+
+    Here "tracker" means the announce server named inside the .torrent,
+    not the download pages the distro checkers read (which this file
+    also calls trackers): Fedora's torrents.json and its tracker's
+    whitelist are separate lists, and a torrent can be on one but not
+    the other.
+
+    Reads the error Transmission keeps for each torrent from the same
+    transmission-remote --json --list snapshot every checker shares, so
+    it contacts no tracker and fetches nothing. Transmission sets error 2
+    ("Tracker returned an error: ..." in its web UI) when a tracker
+    answers an announce with a failure reason or a non-200 HTTP status,
+    and clears it at the next successful announce. It does so only for a
+    torrent with a single tracker, because one dead tracker among several
+    is too common to report (libtransmission/announcer.cc, 4.1.5). A
+    multi-tracker torrent's refusals therefore stay invisible here, and
+    so does a tracker that is unreachable or times out, which never sets
+    the error at all.
+
+    A refusal is usually lasting. Fedora's tracker accepts only the info
+    hashes on its whitelist and answers "Requested download is not
+    authorized for use with this tracker." for any other: a retired
+    torrent, a respin published under the same name (the distro checkers
+    compare names, so they cannot see it), or one torrents.json lists but
+    the tracker has not registered -- in 2026-12, the Fedora 45 x86_64
+    Labs torrents created a week after the release. A refusal can also be
+    brief, such as during a whitelist reload or before the tracker picks
+    up a new torrent, and Transmission's retries back off to two hours.
+    So a torrent alerts only once its tracker has refused it on
+    FAIL_THRESHOLD consecutive runs, counted per torrent in the failures
+    file.
+
+    HTTP 5xx, 429 and 408 answers mean the tracker is overloaded or down,
+    not that it rejects the torrent, so they neither count towards nor
+    reset a streak; neither does a local error, which stops the torrent
+    announcing. A clean announce ends the streak -- no error, or only a
+    tracker warning, which arrives with a successful answer -- and so
+    does removing the torrent.
+
+    Alerts:
+      TRACKER:NAME: REASON (N consecutive runs) - the tracker has refused
+          the torrent on N consecutive runs. Download the .torrent again:
+          upstream may have re-issued it under the same name. If the fresh
+          copy has the same info hash, report the refusal upstream;
+          removing a torrent upstream still lists only trades this alert
+          for NEW
+      MALFORMED:Transmission-errors - the snapshot's error fields were
+          missing or invalid, so no streak was counted or ended
+    """
+
+    # Counter names in the shared failures file are this prefix plus the
+    # exact torrent name. No distro counter name contains a colon.
+    _COUNTER_PREFIX = 'Tracker:'
+
+    # tr_stat_errtype values (see _TORRENT_ERROR_CODES).
+    _TRACKER_WARNING = 1
+    _TRACKER_ERROR = 2
+
+    # Transmission's untranslated wording for a non-200 answer, e.g.
+    # "Tracker HTTP response 503 (Service Unavailable)".
+    _HTTP_STATUS_RE = re.compile(r'Tracker HTTP response (\d{3}) ')
+
+    @classmethod
+    def _is_transient(cls, message: str) -> bool:
+        """True for an overload or outage answer (5xx, 429, 408), after
+        which the tracker may well accept the torrent again."""
+        match = cls._HTTP_STATUS_RE.match(message)
+        if match is None:
+            return False
+        status = int(match.group(1))
+        return status >= 500 or status in (408, 429)
+
+    def check(self) -> None:
+        if self._errored_torrents is None:
+            # Unknown is not clean: leave every streak as it stands.
+            self.alert('MALFORMED:Transmission-errors')
+            return
+
+        refused: dict[str, str] = {}
+        inconclusive: set[str] = set()
+        for torrent in self._errored_torrents:
+            if (torrent.code == self._TRACKER_ERROR
+                    and not self._is_transient(torrent.message)):
+                refused.setdefault(torrent.name, torrent.message)
+            elif torrent.code != self._TRACKER_WARNING:
+                # A transient answer, or a local error that stopped the
+                # torrent: no evidence either way.
+                inconclusive.add(torrent.name)
+
+        # End the streaks of torrents that announced cleanly or are gone.
+        for counter in self._failures.names(self._COUNTER_PREFIX):
+            name = counter.removeprefix(self._COUNTER_PREFIX)
+            if name not in refused and name not in inconclusive:
+                self._failures.clear(counter)
+
+        for name, message in sorted(refused.items()):
+            counter = self._COUNTER_PREFIX + name
+            self._failures.increment(counter)
+            if self._failures.at_threshold(counter):
+                # The reason is the tracker's own text: one line, bounded.
+                reason = _printable(' '.join(message.split()))[:200] or 'no reason given'
+                runs = self._failures.count(counter)
+                self.alert(f'TRACKER:{_printable(name)}: {reason} ({runs} consecutive runs)')
+
+
 ########
 # MAIN #
 ########
@@ -2320,6 +2505,7 @@ CHECKERS: list[type[Checker]] = [
     FedoraChecker,
     MintChecker,
     ProxmoxChecker,
+    TrackerChecker,
     UbuntuChecker,
 ]
 
@@ -2454,7 +2640,8 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
             '  EOL:<line>      local ISOs exist for a release line past EOL\n'
             '  DROPPED:<line>  local ISOs exist for a version no longer offered\n'
             '  MISSING:<glob>  no ISOs of that distro found on disk at all\n'
-            '  MALFORMED:<src> upstream page or listing returned no usable data\n'
+            '  MALFORMED:<src> upstream page or listing (or Transmission\'s error\n'
+            '                  fields) returned no usable data\n'
             '  ERROR:<source>  local state could not be saved (details follow)\n'
             '  UNSAFE:<name>   upstream-supplied name would escape the download dir\n'
             '  EXCEPTION:<cls> a checker crashed unexpectedly (details follow)\n'
@@ -2465,6 +2652,10 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
             '                  from an expired cache, and the cached schedule\n'
             '                  is missing, 72h+ old, or future-dated; can fire\n'
             '                  on the first failure (reason and count follow)\n'
+            '  TRACKER:<name>  the torrent\'s tracker keeps refusing it (e.g. "not\n'
+            '                  authorized"); the reason and consecutive-run\n'
+            '                  count follow. HTTP 5xx, 429 and 408 answers\n'
+            '                  never count\n'
             '  <domain>        that upstream domain returned an empty or error\n'
             '                  response'
         ),
@@ -2517,7 +2708,7 @@ def _run(args: argparse.Namespace) -> int:
     # the report with false NEW/ORPHAN alerts. Query once under the checker
     # lock and validate the whole response before starting any comparisons.
     try:
-        known_torrents = _load_transmission_names()
+        inventory = _load_transmission_inventory()
     except (OSError, subprocess.SubprocessError, UnicodeError, ValueError) as e:
         # Keep the one-alert-per-line contract even if the CLI/RPC diagnosis
         # contains line breaks, and bound diagnostic output from a bad reply.
@@ -2535,7 +2726,9 @@ def _run(args: argparse.Namespace) -> int:
     try:
         failures = FailureTracker(FAIL_FILE, FAIL_THRESHOLD)
         instances = [
-            cls(ISO_DIR, known_torrents, failures, display) for cls in checkers
+            cls(ISO_DIR, inventory.names, failures, display,
+                errored_torrents=inventory.errored)
+            for cls in checkers
         ]
         with ThreadPoolExecutor(max_workers=len(instances)) as pool:
             for future in as_completed(pool.submit(checker.run) for checker in instances):

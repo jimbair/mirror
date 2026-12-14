@@ -83,12 +83,19 @@ Keep them (and their comments) intact when refactoring.
   empty snapshot that causes false NEW/ORPHAN alerts. A valid empty list is
   allowed. Share the immutable complete-name set across all checker threads;
   include stopped/downloading/error-marked torrents. Do not read status.txt
-  or HTML for inventory.
+  or HTML for inventory. The same rows supply each torrent's `error` code
+  and message (`error_string` in the JSON-RPC 2.0 envelope, `errorString`
+  in the legacy one) for `TrackerChecker`. A missing or invalid error field
+  makes the whole error state unknown (`errored` is `None`), never clean,
+  and never invalidates the names.
 - **Threading invariant:** checkers run in a `ThreadPoolExecutor`, and each
-  failure-tracker counter name is owned by exactly one checker thread — that
-  is why `FailureTracker` is unsynchronized by design. If a new checker ever
-  shares a fetch-failure name with another, add the lock the docstring says to
-  add.
+  failure-tracker counter name is owned by exactly one checker thread.
+  `FailureTracker` holds a lock only so that `names()` can list one
+  checker's counters while other threads add and clear theirs; iterating
+  the dict unlocked raises `RuntimeError`. The lock makes single calls
+  atomic, not a sequence of calls. If a new checker ever shares a
+  fetch-failure name with another thread, its increment and threshold check
+  must become one locked operation.
 - **Failure thresholding:** a domain is only reported down after
   `FAIL_THRESHOLD` (3) consecutive failures; transient outages are swallowed
   by design. Mint directory counters are per release, so healthy siblings
@@ -102,6 +109,19 @@ Keep them (and their comments) intact when refactoring.
   (`_STALE_IS_FAILURE_NAMES`), never a parsed page. Ubuntu and Mint fall back to validated
   support caches (`ubuntu-eol.json` and `mint-supported.json`), preventing
   transient outages or partial parses from replacing reliable metadata.
+- **Tracker refusals:** `TrackerChecker` reads Transmission's per-torrent
+  error from the shared snapshot and contacts nothing. Transmission sets
+  error 2 when a tracker answers an announce with a failure reason or a
+  non-200 status, clears it after a successful announce, and sets it only
+  for torrents with a single tracker. A refusal alerts
+  `TRACKER:<name>: <reason> (N consecutive runs)` once it has lasted
+  `FAIL_THRESHOLD` runs, counted as `Tracker:<name>` in `failures.json`.
+  HTTP 5xx, 429 and 408 answers and local errors (code 3) neither count nor
+  reset a streak; no error or a tracker warning (code 1) resets it, and a
+  removed torrent's counter is dropped. An unknown error state alerts
+  `MALFORMED:Transmission-errors` and leaves every counter alone. The
+  reason is the tracker's own text: keep it on one bounded line, escaped
+  with `_printable()`.
 - **Malformed is not removed:** valid Fedora entries are still checked when
   siblings are malformed, but incomplete lists cannot justify STALE/DROPPED
   cleanup alerts for their affected version. Both support parsers require

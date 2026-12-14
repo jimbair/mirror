@@ -37,13 +37,15 @@ python3.11 new-torrents.py mint --verbose  # one checker, with live progress
 ```
 
 The checkers are `alma`, `arch`, `cachy`, `debian`, `fedora`, `mint`,
-`proxmox` and `ubuntu`; names are case-insensitive, and class names such as
-`MintChecker` work too. Alerts go to stdout, one per line. Progress goes to
-stderr and is shown by default when stderr is a terminal.
+`proxmox`, `tracker` and `ubuntu`; names are case-insensitive, and class names
+such as `MintChecker` work too. `tracker` checks the torrents themselves
+rather than a distribution, reporting the ones their tracker keeps refusing.
+Alerts go to stdout, one per line. Progress goes to stderr and is shown by
+default when stderr is a terminal.
 
 | Exit code | Meaning |
 | --- | --- |
-| `0` | Clean run (including fetch failures below the alert threshold), or a successful self-update. |
+| `0` | Clean run (including fetch failures and tracker refusals below the alert threshold), or a successful self-update. |
 | `1` | Alerts, an operational or update error, or another run holding the lock. |
 | `2` | Invalid command-line arguments. |
 
@@ -58,9 +60,10 @@ cover a whole release instead of repeating for each file.
 | `EOL:<line>` | Local files for a release past its support policy. |
 | `DROPPED:<line>` | Local files for a release no longer offered upstream. |
 | `MISSING:<glob>` | No local files match that distro's expected glob. |
-| `MALFORMED:<source>` | Upstream metadata is unusable or incomplete. Usable parts are still checked, but incomplete data never triggers a removal alert. |
+| `MALFORMED:<source>` | Upstream metadata is unusable or incomplete. Usable parts are still checked, but incomplete data never triggers a removal alert. `MALFORMED:Transmission-errors` means Transmission's own error fields were unreadable. |
 | `DOWN:<domain>` | Three fetches in a row from that source failed; the reason and count follow. |
 | `DOWN:Ubuntu-EOL (ubuntu.com)` | Ubuntu's support schedule couldn't be fetched (a stale copy from ubuntu.com's cache counts as a failure), and the cached schedule is missing, at least 72 hours old, or future-dated. Can fire on the first failure. |
+| `TRACKER:<torrent>` | The torrent's tracker refused it on three runs in a row, for example as not authorized; the reason and count follow. Temporary errors such as HTTP 503 never count. |
 | `UNSAFE:<name>` | An upstream name would resolve outside the download directory. |
 | `EXCEPTION:<checker>` | A checker crashed; details follow. |
 | `ERROR:...` | A local prerequisite or state operation failed. If the torrent list can't be read, `ERROR:transmission: ...` ends the run before any checks. |
@@ -71,9 +74,18 @@ including the paid legacy add-on. Mint follows its supported-versions page.
 Both fall back to the last validated support data when upstream is down or
 returns a partial page.
 
+When `TRACKER:` fires, download the `.torrent` file again from the
+distribution and replace the torrent: distributions sometimes re-issue one
+under the same name, and the tracker then refuses the old copy. If the new
+copy is refused too, the tracker is out of step with the distribution's own
+download page, so report it upstream. Removing the torrent instead turns the
+alert into `NEW:` for as long as the distribution offers it. Torrents that
+list more than one tracker aren't checked.
+
 Runtime state lives in `~/.config/new-torrents/`: `lock` keeps runs from
-overlapping, `failures.json` counts consecutive fetch failures per source,
-and `ubuntu-eol.json` and `mint-supported.json` cache the support data.
+overlapping, `failures.json` counts consecutive fetch failures per source and
+consecutive tracker refusals per torrent, and `ubuntu-eol.json` and
+`mint-supported.json` cache the support data.
 
 In production the checker runs hourly from cron, and the cron wrapper turns
 its exit code into a monitoring ping. Monitoring credentials and complete
