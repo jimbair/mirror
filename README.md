@@ -4,10 +4,11 @@
 
 Scripts that run the Linux torrent mirror at
 [mirror.tsue.net](https://mirror.tsue.net/), an AlmaLinux 10 host seeding with
-Transmission. The main one, `new-torrents.py`, checks hourly for new releases
-to mirror and old ones to remove; the others build the index page, look after
-Transmission, and collect Debian torrents. Deployment is manual: pushing to
-this repository doesn't update the host.
+[Transmission](https://github.com/transmission/transmission/). The main one,
+`new-torrents.py`, checks hourly for new releases to mirror and old ones to
+remove; the others build the index page, look after Transmission, and collect
+Debian torrents. Deployment is manual: pushing to this repository doesn't
+update the host.
 
 ## Requirements
 
@@ -17,7 +18,7 @@ this repository doesn't update the host.
   (`/opt/homebrew/bin/python3.11` if Homebrew isn't on your `PATH`). On
   Linux, `python3` works if it is 3.11 or newer.
 - For torrent checks, `/usr/local/bin/transmission-remote` with JSON output
-  support (production runs Transmission 4.1.4), able to reach the local
+  support (production runs Transmission 4.1.x), able to reach the local
   daemon as the cron user.
 - `rsync` for the Debian checker, which a full run includes, and for
   `debian-torrents-fetch.sh`.

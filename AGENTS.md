@@ -8,7 +8,7 @@ Scripts that operate the Linux torrent mirror at [mirror.tsue.net](https://mirro
 The production host runs AlmaLinux 10 with Transmission; these scripts live in
 cron there. The repo has no build step or third-party Python packages. The
 checker needs `transmission-remote` with JSON output support (production uses
-4.1.4); Debian additionally needs rsync. The index builder needs the host
+4.1.x); Debian additionally needs rsync. The index builder needs the host
 tools and data described in README.md. The checker uses Unix-only
 `fcntl.flock`.
 
