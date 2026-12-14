@@ -1,6 +1,6 @@
 # Mirror scripts
 
-[![ShellCheck](https://github.com/jimbair/mirror/actions/workflows/shellcheck.yml/badge.svg)](https://github.com/jimbair/mirror/actions/workflows/shellcheck.yml) [![Tests](https://github.com/jimbair/mirror/actions/workflows/test.yml/badge.svg)](https://github.com/jimbair/mirror/actions/workflows/test.yml) [![Dependabot Updates](https://github.com/jimbair/mirror/actions/workflows/dependabot/dependabot-updates/badge.svg)](https://github.com/jimbair/mirror/actions/workflows/dependabot/dependabot-updates)
+[![ShellCheck](https://github.com/jimbair/mirror/actions/workflows/shellcheck.yml/badge.svg)](https://github.com/jimbair/mirror/actions/workflows/shellcheck.yml) [![Tests](https://github.com/jimbair/mirror/actions/workflows/test.yml/badge.svg)](https://github.com/jimbair/mirror/actions/workflows/test.yml) [![macOS](https://github.com/jimbair/mirror/actions/workflows/macos.yml/badge.svg)](https://github.com/jimbair/mirror/actions/workflows/macos.yml) [![Dependabot Updates](https://github.com/jimbair/mirror/actions/workflows/dependabot/dependabot-updates/badge.svg)](https://github.com/jimbair/mirror/actions/workflows/dependabot/dependabot-updates)
 
 Scripts used to maintain the Linux torrent mirror at
 [mirror.tsue.net](https://mirror.tsue.net/). The production host runs AlmaLinux
