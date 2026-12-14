@@ -48,12 +48,18 @@ git ls-files -z '*.sh' | xargs -0 shellcheck  # the ShellCheck workflow's check
   hyphen in `new-torrents.py` rules out a plain import) — preserve that pattern
   if you add or rename test files.
 - CI (`.github/workflows/test.yml`) runs the suites on Ubuntu (Python 3.11)
-  and in an `almalinux:10` container, and the torrent-fetch tests on macOS
-  too, on every push to `main`, on pull requests, and when started by hand
-  (`workflow_dispatch`).
+  and in an `almalinux:10` container on every push to `main`, on pull
+  requests, and when started by hand (`workflow_dispatch`).
   `.github/workflows/shellcheck.yml` runs ShellCheck 0.12.0 on the shell
   scripts on the same events. Any finding fails it, style notes included:
   fix the code, or disable that one check with a comment saying why.
+  `.github/workflows/macos.yml` runs the torrent-fetch tests on macOS too,
+  but only for pushes and pull requests that change
+  `debian-torrents-fetch.sh`, its tests or that workflow, and by hand.
+  GitHub's macOS runners are sometimes too scarce to pick up a job, and a
+  job no runner picks up fails its whole run, so it stays out of Tests. A
+  macOS run annotated "The job was not acquired by Runner" ran no tests:
+  re-run it rather than looking for a bug.
 - `new-torrents.py` does real network fetches and reads
   `/var/lib/transmission/Downloads` when run without mocked inputs; don't run
   the full checkers casually — tests are the safe way to exercise behavior.
