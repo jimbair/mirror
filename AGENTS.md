@@ -121,7 +121,12 @@ Keep them (and their comments) intact when refactoring.
   removed torrent's counter is dropped. An unknown error state alerts
   `MALFORMED:Transmission-errors` and leaves every counter alone. The
   reason is the tracker's own text: keep it on one bounded line, escaped
-  with `_printable()`.
+  with `_printable()`. `TRACKER_EXCLUSIONS` is the one deliberate exception
+  to the alert contract: exact names of torrents whose refusal is already
+  reported upstream, grouped under the ticket's link and skipped by
+  `TrackerChecker` only. Delete a group once its ticket is fixed. Tests must
+  patch the list and never rely on its shipped entries, so that deleting
+  them changes nothing else.
 - **Malformed is not removed:** valid Fedora entries are still checked when
   siblings are malformed, but incomplete lists cannot justify STALE/DROPPED
   cleanup alerts for their affected version. Both support parsers require

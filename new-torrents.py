@@ -44,6 +44,25 @@ TRANSMISSION_TIMEOUT = 30
 # Transient outages are silently ignored until this threshold is reached.
 FAIL_THRESHOLD = 3
 
+# Torrents TrackerChecker skips because their tracker's refusal is already
+# reported upstream, and only upstream can fix it. Left in, one known problem
+# fails every run, and a check that is already failing can't signal a new
+# alert. Use exact torrent names; the distro checkers still cover them.
+# Once a ticket is fixed, delete its entries. Nothing else refers to them,
+# and an empty list is fine. A torrent that is still refused then alerts
+# again after FAIL_THRESHOLD runs.
+TRACKER_EXCLUSIONS: frozenset[str] = frozenset({
+    # Fedora 45 x86_64 Labs, reported 2026-12-14:
+    # https://forge.fedoraproject.org/releng/tickets/issues/13645
+    'Fedora-Astronomy_KDE-Live-x86_64-45',
+    'Fedora-Design_suite-Live-x86_64-45',
+    'Fedora-Games-Live-x86_64-45',
+    'Fedora-Jam_KDE-Live-x86_64-45',
+    'Fedora-Python-Classroom-Live-x86_64-45',
+    'Fedora-Scientific_KDE-Live-x86_64-45',
+    'Fedora-Security-Live-x86_64-45',
+})
+
 # XDG-compliant config dir; created on first run if absent
 FAIL_FILE = Path.home() / '.config' / 'new-torrents' / 'failures.json'
 
@@ -2427,6 +2446,10 @@ class TrackerChecker(Checker):
     tracker warning, which arrives with a successful answer -- and so
     does removing the torrent.
 
+    Torrents named in TRACKER_EXCLUSIONS are skipped whatever the reason
+    for the refusal, and any streak they had is dropped, so deleting an
+    entry starts its count over.
+
     Alerts:
       TRACKER:NAME: REASON (N consecutive runs) - the tracker has refused
           the torrent on N consecutive runs. Download the .torrent again:
@@ -2469,6 +2492,9 @@ class TrackerChecker(Checker):
         refused: dict[str, str] = {}
         inconclusive: set[str] = set()
         for torrent in self._errored_torrents:
+            if torrent.name in TRACKER_EXCLUSIONS:
+                # In neither set, so the loop below drops its streak.
+                continue
             if (torrent.code == self._TRACKER_ERROR
                     and not self._is_transient(torrent.message)):
                 refused.setdefault(torrent.name, torrent.message)

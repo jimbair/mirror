@@ -78,9 +78,11 @@ When `TRACKER:` fires, download the `.torrent` file again from the
 distribution and replace the torrent: distributions sometimes re-issue one
 under the same name, and the tracker then refuses the old copy. If the new
 copy is refused too, the tracker is out of step with the distribution's own
-download page, so report it upstream. Removing the torrent instead turns the
-alert into `NEW:` for as long as the distribution offers it. Torrents that
-list more than one tracker aren't checked.
+download page, so report it upstream. To silence the alert until it's fixed,
+commit the torrent's name to `TRACKER_EXCLUSIONS` in `new-torrents.py`, and
+delete it again afterwards. Removing the torrent instead turns the alert into
+`NEW:` for as long as the distribution offers it. Torrents that list more
+than one tracker aren't checked.
 
 Runtime state lives in `~/.config/new-torrents/`: `lock` keeps runs from
 overlapping, `failures.json` counts consecutive fetch failures per source and

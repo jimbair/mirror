@@ -3852,6 +3852,12 @@ class TestTrackerChecker(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.state = self.tmp / 'failures.json'
+        self._exclude()
+
+    def _exclude(self, *names):
+        """Replace the exclusions for the rest of the test. The shipped
+        entries come and go with upstream tickets, so no test uses them."""
+        self.enterContext(patch.object(nt, 'TRACKER_EXCLUSIONS', frozenset(names)))
 
     def _run(self, *errored):
         """One hourly run: load the counters, check this snapshot's
@@ -3983,6 +3989,30 @@ class TestTrackerChecker(unittest.TestCase):
         self.assertEqual(self._count(), 2)
         self.assertEqual(self._run(*rows), {self._alert(3)})
 
+    def test_excluded_torrent_is_skipped_and_similar_names_still_alert(self):
+        """An exclusion silences one exact name, even one whose streak is
+        long past the threshold when it is added."""
+        shorter, longer = self.NAME[:-1], f'{self.NAME}0'
+        self.state.write_text(json.dumps({f'Tracker:{self.NAME}': 96}))
+        self._exclude(self.NAME)
+        rows = [(name, 2, self.REFUSAL) for name in (shorter, self.NAME, longer)]
+        self.assertEqual(self._run(*rows), set())
+        self.assertEqual(self._count(), 0)
+        self.assertEqual(self._run(*rows), set())
+        self.assertEqual(self._run(*rows), {self._alert(3, name=shorter),
+                                            self._alert(3, name=longer)})
+
+    def test_deleting_an_exclusion_starts_the_count_over(self):
+        """If upstream's fix didn't work, the alert comes back by itself."""
+        refused = (self.NAME, 2, self.REFUSAL)
+        self._exclude(self.NAME)
+        for _ in range(5):
+            self.assertEqual(self._run(refused), set())
+        self._exclude()
+        self.assertEqual(self._run(refused), set())
+        self.assertEqual(self._run(refused), set())
+        self.assertEqual(self._run(refused), {self._alert(3)})
+
 
 # main() guard tests
 
@@ -4002,6 +4032,8 @@ class TestMain(unittest.TestCase):
             'ISO_DIR': self.iso_dir,
             'FAIL_FILE': self.tmp / 'failures.json',
             'LOCK_FILE': self.tmp / 'lock',
+            # The shipped entries come and go; no test may depend on them.
+            'TRACKER_EXCLUSIONS': frozenset(),
         }
         if extra_patches:
             patches.update(extra_patches)
