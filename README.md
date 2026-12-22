@@ -63,16 +63,23 @@ cover a whole release instead of repeating for each file.
 | `MALFORMED:<source>` | Upstream metadata is unusable or incomplete. Usable parts are still checked, but incomplete data never triggers a removal alert. `MALFORMED:Transmission-errors` means Transmission's own error fields were unreadable. |
 | `DOWN:<domain>` | Three fetches in a row from that source failed; the reason and count follow. |
 | `DOWN:Ubuntu-EOL (ubuntu.com)` | Ubuntu's support schedule couldn't be fetched (a stale copy from ubuntu.com's cache counts as a failure), and the cached schedule is missing, at least 72 hours old, or future-dated. Can fire on the first failure. |
-| `TRACKER:<torrent>` | The torrent's tracker refused it on three runs in a row, for example as not authorized; the reason and count follow. Temporary errors such as HTTP 503 never count. |
+| `TRACKER:<torrent>` | The torrent's tracker refused it on three runs in a row, for example as not authorized; the reason and count follow. Runs that got no answer never count, nor do temporary errors such as HTTP 503. |
 | `UNSAFE:<name>` | An upstream name would resolve outside the download directory. |
 | `EXCEPTION:<checker>` | A checker crashed; details follow. |
-| `ERROR:...` | A local prerequisite or state operation failed. If the torrent list can't be read, `ERROR:transmission: ...` ends the run before any checks. |
+| `ERROR:...` | A local prerequisite or state operation failed. If the torrent list can't be read, `ERROR:transmission: ...` ends the run before any checks. The tracker check also raises it, without ending the run, if Transmission can't announce a refused torrent again or say how that went. |
 | A bare hostname | That source returned an empty or unexpectedly short page. |
 
 Ubuntu keeps a release line until Canonical stops supporting it in any form,
 including the paid legacy add-on. Mint follows its supported-versions page.
 Both fall back to the last validated support data when upstream is down or
 returns a partial page.
+
+Transmission shows a tracker's refusal until an announce succeeds, even if
+every later try got no answer, and it can wait two hours between tries. The
+tracker check therefore has it announce those torrents again and judges only
+the new answer. That usually takes a second or two, and up to 90 seconds if
+the tracker doesn't respond. If the tracker accepts a torrent again, this also
+gets it going without anyone stepping in.
 
 When `TRACKER:` fires, download the `.torrent` file again from the
 distribution and replace the torrent: distributions sometimes re-issue one

@@ -82,12 +82,14 @@ Keep them (and their comments) intact when refactoring.
   invalid inventory must exit 1 with an operational alert, never become an
   empty snapshot that causes false NEW/ORPHAN alerts. A valid empty list is
   allowed. Share the immutable complete-name set across all checker threads;
-  include stopped/downloading/error-marked torrents. Do not read status.txt
-  or HTML for inventory. The same rows supply each torrent's `error` code
-  and message (`error_string` in the JSON-RPC 2.0 envelope, `errorString`
-  in the legacy one) for `TrackerChecker`. A missing or invalid error field
-  makes the whole error state unknown (`errored` is `None`), never clean,
-  and never invalidates the names.
+  include stopped/downloading/error-marked torrents. Do not read status.txt or
+  HTML for inventory. The same rows supply each torrent's `error` code and
+  message (`error_string` in the JSON-RPC 2.0 envelope, `errorString` in the
+  legacy one) for `TrackerChecker`, plus the `id` of each errored torrent. If
+  an error field is missing or invalid, or an errored torrent has no valid
+  `id`, the whole error state is unknown (`errored` is `None`), never clean,
+  and the names stay valid. IDs change when the daemon restarts, so never
+  store them.
 - **Threading invariant:** checkers run in a `ThreadPoolExecutor`, and each
   failure-tracker counter name is owned by exactly one checker thread.
   `FailureTracker` holds a lock only so that `names()` can list one
@@ -109,24 +111,42 @@ Keep them (and their comments) intact when refactoring.
   (`_STALE_IS_FAILURE_NAMES`), never a parsed page. Ubuntu and Mint fall back to validated
   support caches (`ubuntu-eol.json` and `mint-supported.json`), preventing
   transient outages or partial parses from replacing reliable metadata.
-- **Tracker refusals:** `TrackerChecker` reads Transmission's per-torrent
-  error from the shared snapshot and contacts nothing. Transmission sets
-  error 2 when a tracker answers an announce with a failure reason or a
-  non-200 status, clears it after a successful announce, and sets it only
-  for torrents with a single tracker. A refusal alerts
+- **Tracker refusals:** `TrackerChecker` starts from Transmission's
+  per-torrent error in the shared snapshot. Transmission sets error 2 when a
+  tracker answers an announce with a failure reason or a non-200 status, and
+  sets it only for torrents with a single tracker. A refusal alerts
   `TRACKER:<name>: <reason> (N consecutive runs)` once it has lasted
   `FAIL_THRESHOLD` runs, counted as `Tracker:<name>` in `failures.json`.
-  HTTP 5xx, 429 and 408 answers and local errors (code 3) neither count nor
-  reset a streak; no error or a tracker warning (code 1) resets it, and a
-  removed torrent's counter is dropped. An unknown error state alerts
-  `MALFORMED:Transmission-errors` and leaves every counter alone. The
-  reason is the tracker's own text: keep it on one bounded line, escaped
-  with `_printable()`. `TRACKER_EXCLUSIONS` is the one deliberate exception
-  to the alert contract: exact names of torrents whose refusal is already
-  reported upstream, grouped under the ticket's link and skipped by
-  `TrackerChecker` only. Delete a group once its ticket is fixed. Tests must
-  patch the list and never rely on its shipped entries, so that deleting
-  them changes nothing else.
+  Getting no answer, HTTP 5xx, 429 and 408 answers, and local errors (code 3)
+  neither count nor reset a streak; a successful announce resets it, even with
+  a tracker warning (code 1), and a removed torrent's counter is dropped. An
+  unknown error state alerts `MALFORMED:Transmission-errors` and leaves every
+  counter alone. The reason is the tracker's own text: keep it on one bounded
+  line, escaped with `_printable()`. `TRACKER_EXCLUSIONS` is the one
+  deliberate exception to the alert contract: exact names of torrents whose
+  refusal is already reported upstream, grouped under the ticket's link and
+  skipped by `TrackerChecker` only. Delete a group once its ticket is fixed.
+  Tests must patch the list and never rely on its shipped entries, so that
+  deleting them changes nothing else.
+- **Ask first, then judge:** only a successful announce clears Transmission's
+  error, so a later try that times out or can't connect leaves an earlier
+  refusal showing, for hours if the tracker stays down. Never count the
+  snapshot's error by itself. Each run has Transmission announce every torrent
+  showing a refusal again, with one `--reannounce`, waits for the answers and
+  judges those. Doing it the other way round isn't enough: each run would
+  count the answer from just after the run before, and could alert up to an
+  hour after the tracker recovered. Leave out excluded torrents, and ones
+  whose tracker said it was overloaded.
+- **Waiting for a tracker's answer:** `--json --torrent ID --info-trackers`
+  describes the latest finished announce. Ask about one torrent per call,
+  because the reply has no name or ID. Go by `last_announce_time`, and not by
+  `announce_state`, which stays "queued" after an "unregistered torrent"
+  refusal. Transmission silently skips a torrent that is paused or was
+  announced in the past two minutes, so accept an answer that recent and
+  always bound the wait. It cuts the reason off at 127 bytes, possibly inside
+  a character, so decode that reply leniently. An unrecognized result counts
+  as a refusal: new wording must not silence the check. If a call fails, alert
+  `ERROR:transmission: ...` and leave every counter alone.
 - **Malformed is not removed:** valid Fedora entries are still checked when
   siblings are malformed, but incomplete lists cannot justify STALE/DROPPED
   cleanup alerts for their affected version. Both support parsers require

@@ -36,7 +36,8 @@ from typing import NamedTuple
 ISO_DIR = Path('/var/lib/transmission/Downloads')
 
 # Query the local daemon independently of HTML publication. One bounded call
-# supplies every checker in a run.
+# supplies every checker in a run; TrackerChecker makes more of its own, but
+# only while a torrent shows a refusal by its tracker.
 TRANSMISSION_REMOTE = '/usr/local/bin/transmission-remote'
 TRANSMISSION_TIMEOUT = 30
 
@@ -110,11 +111,14 @@ class StaleResponseError(ValueError):
 
 class ErroredTorrent(NamedTuple):
     """A torrent whose Transmission error field is set: the code (see
-    _TORRENT_ERROR_CODES) and Transmission's message, which for a
-    tracker error is the tracker's own answer exactly as received."""
+    _TORRENT_ERROR_CODES), Transmission's message, which for a tracker
+    error is the tracker's own answer exactly as received, and the ID
+    that transmission-remote --torrent takes. The daemon renumbers its
+    torrents when it restarts, so an ID is only good within one run."""
     name: str
     code: int
     message: str
+    id: int
 
 
 class TransmissionInventory(NamedTuple):
@@ -144,9 +148,10 @@ def _printable(text: str) -> str:
                    for ch in text)
 
 
-def _parse_transmission_inventory(output: str) -> TransmissionInventory:
-    """Validate a complete RPC inventory: exact torrent names, plus the
-    error state --list returns for each torrent."""
+def _rpc_torrents(output: str) -> list:
+    """Return the torrents list from a transmission-remote --json reply,
+    or raise ValueError if the request didn't succeed. The rows
+    themselves are not validated."""
     reply = json.loads(output)
     if not isinstance(reply, dict):
         raise ValueError('expected a Transmission RPC response object')
@@ -154,7 +159,7 @@ def _parse_transmission_inventory(output: str) -> TransmissionInventory:
     # transmission-remote --json prints the raw response before its normal
     # RPC error checks, so even exit 0 can contain an error. Its 4.1 client
     # also negotiates between the legacy envelope and JSON-RPC 2.0; validate
-    # the corresponding success result before accepting either inventory.
+    # the corresponding success result before accepting either reply.
     if 'error' in reply:
         error = reply['error']
         message = (error.get('message', 'unknown error') if isinstance(error, dict)
@@ -171,11 +176,16 @@ def _parse_transmission_inventory(output: str) -> TransmissionInventory:
 
     if not isinstance(arguments, dict) or not isinstance(arguments.get('torrents'), list):
         raise ValueError('Transmission RPC response has no valid torrents list')
+    return arguments['torrents']
 
+
+def _parse_transmission_inventory(output: str) -> TransmissionInventory:
+    """Validate a complete RPC inventory: exact torrent names, plus the
+    error state --list returns for each torrent."""
     names = set()
     errored = []
     errors_readable = True
-    for torrent in arguments['torrents']:
+    for torrent in _rpc_torrents(output):
         if (not isinstance(torrent, dict)
                 or not isinstance(torrent.get('name'), str) or not torrent['name']):
             # A bad sibling cannot be treated as an absent torrent: that
@@ -194,24 +204,49 @@ def _parse_transmission_inventory(output: str) -> TransmissionInventory:
                 or code not in _TORRENT_ERROR_CODES or not isinstance(message, str)):
             errors_readable = False
         elif code:
-            errored.append(ErroredTorrent(torrent['name'], code, message))
+            # TrackerChecker can't have a torrent announced again without
+            # its ID, so an unusable one also makes the state unknown.
+            torrent_id = torrent.get('id')
+            if (not isinstance(torrent_id, int) or isinstance(torrent_id, bool)
+                    or torrent_id < 1):
+                errors_readable = False
+            else:
+                errored.append(ErroredTorrent(torrent['name'], code, message, torrent_id))
     # An empty list is a valid inventory. Preserve spaces, Unicode and HTML
     # characters in names, and share one immutable snapshot across threads.
     return TransmissionInventory(
         frozenset(names), tuple(sorted(errored)) if errors_readable else None)
 
 
-def _load_transmission_inventory() -> TransmissionInventory:
-    """Take one live inventory snapshot without writing any shared files."""
+# Everything a failed transmission-remote call or an unusable reply raises.
+_TRANSMISSION_ERRORS = (OSError, subprocess.SubprocessError, UnicodeError, ValueError)
+
+
+def _transmission_remote(*args: str, errors: str = 'strict') -> str:
+    """Run one bounded command against the local daemon and return its
+    output, with errors saying what to do about invalid UTF-8 (as for
+    bytes.decode). Failures raise one of _TRANSMISSION_ERRORS."""
     result = subprocess.run(
-        [TRANSMISSION_REMOTE, '--json', '--list'],
-        capture_output=True, text=True, encoding='utf-8',
+        [TRANSMISSION_REMOTE, *args],
+        capture_output=True, text=True, encoding='utf-8', errors=errors,
         timeout=TRANSMISSION_TIMEOUT,
     )
     if result.returncode != 0:
         detail = ' '.join(result.stderr.split())[:200] or 'no stderr output'
         raise ValueError(f'transmission-remote exit {result.returncode}: {detail}')
-    return _parse_transmission_inventory(result.stdout)
+    return result.stdout
+
+
+def _transmission_alert(error: Exception) -> str:
+    """The alert for a failed Transmission call. Keeps the
+    one-alert-per-line contract even if the CLI/RPC diagnosis contains
+    line breaks, and bounds diagnostic output from a bad reply."""
+    return f"ERROR:transmission: {' '.join(str(error).split())[:300]}"
+
+
+def _load_transmission_inventory() -> TransmissionInventory:
+    """Take one live inventory snapshot without writing any shared files."""
+    return _parse_transmission_inventory(_transmission_remote('--json', '--list'))
 
 
 class FailureTracker:
@@ -2406,7 +2441,7 @@ class DebianChecker(Checker):
 #######################
 
 class TrackerChecker(Checker):
-    """Transmission — torrents their tracker keeps refusing, such as "not authorized"; transient HTTP 5xx, 429 and 408 answers are ignored.
+    """Transmission — torrents their tracker keeps refusing, such as "not authorized"; no answer, or a transient HTTP 5xx, 429 or 408, is ignored.
 
     Here "tracker" means the announce server named inside the .torrent,
     not the download pages the distro checkers read (which this file
@@ -2414,17 +2449,27 @@ class TrackerChecker(Checker):
     whitelist are separate lists, and a torrent can be on one but not
     the other.
 
-    Reads the error Transmission keeps for each torrent from the same
-    transmission-remote --json --list snapshot every checker shares, so
-    it contacts no tracker and fetches nothing. Transmission sets error 2
-    ("Tracker returned an error: ..." in its web UI) when a tracker
-    answers an announce with a failure reason or a non-200 HTTP status,
-    and clears it at the next successful announce. It does so only for a
-    torrent with a single tracker, because one dead tracker among several
-    is too common to report (libtransmission/announcer.cc, 4.1.5). A
-    multi-tracker torrent's refusals therefore stay invisible here, and
-    so does a tracker that is unreachable or times out, which never sets
-    the error at all.
+    Starts from the error Transmission keeps for each torrent, in the
+    same transmission-remote --json --list snapshot every checker shares.
+    Transmission sets error 2 ("Tracker returned an error: ..." in its
+    web UI) when a tracker answers an announce with a failure reason or a
+    non-200 HTTP status. It does so only for a torrent with a single
+    tracker, because one dead tracker among several is too common to
+    report (libtransmission/announcer.cc, 4.1.5). A multi-tracker
+    torrent's refusals therefore stay invisible here, and so does a
+    tracker that is unreachable or times out, which never sets the error
+    at all.
+
+    That error is what the tracker once answered, not what it answers
+    now. Only a successful announce clears it, so a later try that times
+    out or can't connect leaves the old refusal showing, and Transmission
+    waits longer after each failure, up to two hours. In 2026-12 a Debian
+    torrent showed "torrent not found" on 14 hourly runs in a row, which
+    could equally have been a night of refusals or a single one followed
+    by timeouts. So for torrents that show a refusal, each run has
+    Transmission announce them again, waits for the answer, and judges
+    only that. If the tracker has taken a torrent back, this also gets it
+    announcing again, without an alert.
 
     A refusal is usually lasting. Fedora's tracker accepts only the info
     hashes on its whitelist and answers "Requested download is not
@@ -2434,31 +2479,36 @@ class TrackerChecker(Checker):
     the tracker has not registered -- in 2026-12, the Fedora 45 x86_64
     Labs torrents created a week after the release. A refusal can also be
     brief, such as during a whitelist reload or before the tracker picks
-    up a new torrent, and Transmission's retries back off to two hours.
-    So a torrent alerts only once its tracker has refused it on
-    FAIL_THRESHOLD consecutive runs, counted per torrent in the failures
-    file.
+    up a new torrent. So a torrent alerts only once its tracker has
+    refused it on FAIL_THRESHOLD consecutive runs, counted per torrent in
+    the failures file.
 
-    HTTP 5xx, 429 and 408 answers mean the tracker is overloaded or down,
-    not that it rejects the torrent, so they neither count towards nor
-    reset a streak; neither does a local error, which stops the torrent
-    announcing. A clean announce ends the streak -- no error, or only a
-    tracker warning, which arrives with a successful answer -- and so
-    does removing the torrent.
+    Getting no answer says nothing about the torrent, so it neither
+    counts towards nor resets a streak. Neither does an HTTP 5xx, 429 or
+    408 answer, which means the tracker is overloaded or down (a torrent
+    showing one is left to Transmission's own retries, because an
+    overloaded tracker should be asked less often, not more), nor a local
+    error, which stops the torrent announcing. A clean announce ends the
+    streak -- no error, or only a tracker warning, which arrives with a
+    successful answer -- and so does removing the torrent.
 
     Torrents named in TRACKER_EXCLUSIONS are skipped whatever the reason
-    for the refusal, and any streak they had is dropped, so deleting an
-    entry starts its count over.
+    for the refusal: they aren't announced again, and any streak they had
+    is dropped, so deleting an entry starts its count over.
 
     Alerts:
       TRACKER:NAME: REASON (N consecutive runs) - the tracker has refused
-          the torrent on N consecutive runs. Download the .torrent again:
-          upstream may have re-issued it under the same name. If the fresh
-          copy has the same info hash, report the refusal upstream;
-          removing a torrent upstream still lists only trades this alert
-          for NEW
+          the torrent on N consecutive runs, including this one and
+          leaving out any where it gave no answer. Download the .torrent
+          again: upstream may have re-issued it under the same name. If
+          the fresh copy has the same info hash, report the refusal
+          upstream; removing a torrent upstream still lists only trades
+          this alert for NEW
       MALFORMED:Transmission-errors - the snapshot's error fields were
           missing or invalid, so no streak was counted or ended
+      ERROR:transmission: DETAIL - Transmission couldn't be told to
+          announce a refused torrent again, or be asked how that went, so
+          no streak was counted or ended
     """
 
     # Counter names in the shared failures file are this prefix plus the
@@ -2470,18 +2520,107 @@ class TrackerChecker(Checker):
     _TRACKER_ERROR = 2
 
     # Transmission's untranslated wording for a non-200 answer, e.g.
-    # "Tracker HTTP response 503 (Service Unavailable)".
-    _HTTP_STATUS_RE = re.compile(r'Tracker HTTP response (\d{3}) ')
+    # "Tracker HTTP response 503 (Service Unavailable)". A tracker that
+    # closes the connection without answering gets status 0: "Tracker
+    # HTTP response 0 (No Response)".
+    _HTTP_STATUS_RE = re.compile(r'Tracker HTTP response (\d+) ')
+
+    # Its untranslated result for an announce that never connected. One
+    # that connected and then timed out sets last_announce_timed_out.
+    _NO_CONNECTION = 'Could not connect to tracker'
+
+    # How --info-trackers describes the latest finished announce: each
+    # key in the spelling of the JSON-RPC 2.0 envelope and of the legacy
+    # one (libtransmission/api-compat.cc), and its type.
+    _LATEST_ANNOUNCE = (
+        ('last_announce_time', 'lastAnnounceTime', int),
+        ('last_announce_result', 'lastAnnounceResult', str),
+        ('last_announce_succeeded', 'lastAnnounceSucceeded', bool),
+        ('last_announce_timed_out', 'lastAnnounceTimedOut', bool),
+    )
+
+    # Transmission ignores a request to announce within two minutes of the
+    # previous announce, so an answer that recent has to do. The other few
+    # seconds allow for its clock, which it updates once a second.
+    _RECENT = 125
+
+    # How long to wait for new answers. Transmission gives an announce 45
+    # seconds, and may first let a scrape finish, which gets 30.
+    _ANSWER_TIMEOUT = 90
 
     @classmethod
     def _is_transient(cls, message: str) -> bool:
-        """True for an overload or outage answer (5xx, 429, 408), after
-        which the tracker may well accept the torrent again."""
+        """True for an overload or outage answer (5xx, 429, 408, or none
+        at all), after which the tracker may well accept the torrent
+        again."""
         match = cls._HTTP_STATUS_RE.match(message)
         if match is None:
             return False
         status = int(match.group(1))
-        return status >= 500 or status in (408, 429)
+        return status >= 500 or status in (0, 408, 429)
+
+    def _latest_announce(self, torrent: ErroredTorrent) -> tuple[int, str, bool, bool]:
+        """Return the torrent's latest finished announce, as the values
+        of _LATEST_ANNOUNCE."""
+        # The reply has no name or ID to match rows by, so ask about one
+        # torrent at a time. Transmission cuts the tracker's reason off at
+        # 127 bytes, which can leave half a character at the end.
+        rows = _rpc_torrents(_transmission_remote(
+            '--json', '--torrent', str(torrent.id), '--info-trackers', errors='replace'))
+        unusable = ValueError(
+            f'Transmission RPC response has no usable tracker details for torrent {torrent.id}')
+        if len(rows) != 1 or not isinstance(rows[0], dict):
+            raise unusable
+        trackers = rows[0].get('tracker_stats', rows[0].get('trackerStats'))
+        if not isinstance(trackers, list) or not trackers:
+            raise unusable
+        announces = []
+        for tracker in trackers:
+            if not isinstance(tracker, dict):
+                raise unusable
+            announce = tuple(tracker.get(modern, tracker.get(legacy))
+                             for modern, legacy, _ in self._LATEST_ANNOUNCE)
+            if any(type(value) is not kind
+                   for value, (_, _, kind) in zip(announce, self._LATEST_ANNOUNCE)):
+                raise unusable
+            announces.append(announce)
+        # A torrent showing a tracker error normally has a single tracker,
+        # but its list can be edited while the error is showing.
+        return max(announces)
+
+    def _ask_again(self, torrents: list[ErroredTorrent]) -> tuple[dict[str, str], set[str]]:
+        """Have Transmission announce the torrents again, and wait for the
+        answers. Returns the reason for each refusal, by torrent name, and
+        the names of the torrents that got no answer.
+
+        Anything unrecognized, such as a translated message, counts as a
+        refusal: a needless alert is better than a refusal nobody hears
+        about.
+        """
+        recent = time.time() - self._RECENT
+        self._debug('waiting for the tracker to answer again')
+        _transmission_remote(
+            '--torrent', ','.join(str(torrent.id) for torrent in torrents), '--reannounce')
+        refused: dict[str, str] = {}
+        unanswered: set[str] = set()
+        seconds_left = self._ANSWER_TIMEOUT
+        for torrent in torrents:
+            # They all announce at once, so the time spent waiting for one
+            # counts for the rest. A paused torrent isn't announced and
+            # uses up the time. Don't go by announce_state instead: it
+            # stays "queued" once a tracker answers "unregistered torrent",
+            # after which Transmission stops trying.
+            when, result, succeeded, timed_out = self._latest_announce(torrent)
+            while when < recent and seconds_left:
+                time.sleep(1)
+                seconds_left -= 1
+                when, result, succeeded, timed_out = self._latest_announce(torrent)
+            if (when < recent or timed_out or result == self._NO_CONNECTION
+                    or self._is_transient(result)):
+                unanswered.add(torrent.name)
+            elif not succeeded:
+                refused.setdefault(torrent.name, result)
+        return refused, unanswered
 
     def check(self) -> None:
         if self._errored_torrents is None:
@@ -2489,7 +2628,7 @@ class TrackerChecker(Checker):
             self.alert('MALFORMED:Transmission-errors')
             return
 
-        refused: dict[str, str] = {}
+        showing_refusal: list[ErroredTorrent] = []
         inconclusive: set[str] = set()
         for torrent in self._errored_torrents:
             if torrent.name in TRACKER_EXCLUSIONS:
@@ -2497,11 +2636,22 @@ class TrackerChecker(Checker):
                 continue
             if (torrent.code == self._TRACKER_ERROR
                     and not self._is_transient(torrent.message)):
-                refused.setdefault(torrent.name, torrent.message)
+                showing_refusal.append(torrent)
             elif torrent.code != self._TRACKER_WARNING:
                 # A transient answer, or a local error that stopped the
                 # torrent: no evidence either way.
                 inconclusive.add(torrent.name)
+
+        refused: dict[str, str] = {}
+        if showing_refusal:
+            try:
+                refused, unanswered = self._ask_again(showing_refusal)
+            except _TRANSMISSION_ERRORS as e:
+                # Unknown is neither clean nor a refusal: leave every
+                # streak as it stands.
+                self.alert(_transmission_alert(e))
+                return
+            inconclusive |= unanswered
 
         # End the streaks of torrents that announced cleanly or are gone.
         for counter in self._failures.names(self._COUNTER_PREFIX):
@@ -2655,7 +2805,9 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         prog='new-torrents.py',
         description=(
             'Check for new ISO torrents to mirror on mirror.tsue.net.\n'
-            'Queries transmission-remote --json --list once per run.\n'
+            'Queries transmission-remote --json --list once per run. If a\n'
+            'tracker refused a torrent, has Transmission announce it again and\n'
+            'waits for the answer.\n'
             '\n'
             'Alerts print to stdout, one per line; any alert makes the run\n'
             'exit non-zero so healthchecks.io fires. Each alert repeats\n'
@@ -2668,7 +2820,8 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
             '  MISSING:<glob>  no ISOs of that distro found on disk at all\n'
             '  MALFORMED:<src> upstream page or listing (or Transmission\'s error\n'
             '                  fields) returned no usable data\n'
-            '  ERROR:<source>  local state could not be saved (details follow)\n'
+            '  ERROR:<source>  a Transmission request failed, or local state\n'
+            '                  could not be saved (details follow)\n'
             '  UNSAFE:<name>   upstream-supplied name would escape the download dir\n'
             '  EXCEPTION:<cls> a checker crashed unexpectedly (details follow)\n'
             '  DOWN:<domain>   fetches from that upstream domain keep failing; the\n'
@@ -2680,8 +2833,8 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
             '                  on the first failure (reason and count follow)\n'
             '  TRACKER:<name>  the torrent\'s tracker keeps refusing it (e.g. "not\n'
             '                  authorized"); the reason and consecutive-run\n'
-            '                  count follow. HTTP 5xx, 429 and 408 answers\n'
-            '                  never count\n'
+            '                  count follow. Runs that got no answer never\n'
+            '                  count, nor do HTTP 5xx, 429 and 408 answers\n'
             '  <domain>        that upstream domain returned an empty or error\n'
             '                  response'
         ),
@@ -2735,11 +2888,8 @@ def _run(args: argparse.Namespace) -> int:
     # lock and validate the whole response before starting any comparisons.
     try:
         inventory = _load_transmission_inventory()
-    except (OSError, subprocess.SubprocessError, UnicodeError, ValueError) as e:
-        # Keep the one-alert-per-line contract even if the CLI/RPC diagnosis
-        # contains line breaks, and bound diagnostic output from a bad reply.
-        detail = ' '.join(str(e).split())[:300]
-        print(f'ERROR:transmission: {detail}')
+    except _TRANSMISSION_ERRORS as e:
+        print(_transmission_alert(e))
         return 1
 
     # Run the selected checker(s) concurrently. Show the live status
