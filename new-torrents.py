@@ -36,8 +36,8 @@ from typing import NamedTuple
 ISO_DIR = Path('/var/lib/transmission/Downloads')
 
 # Query the local daemon independently of HTML publication. One bounded call
-# supplies every checker in a run; TrackerChecker makes more of its own, but
-# only while a torrent shows a refusal by its tracker.
+# supplies every checker in a run. TrackerChecker also asks how each torrent's
+# latest announce went, and makes more calls while one shows a refusal.
 TRANSMISSION_REMOTE = '/usr/local/bin/transmission-remote'
 TRANSMISSION_TIMEOUT = 30
 
@@ -45,13 +45,21 @@ TRANSMISSION_TIMEOUT = 30
 # Transient outages are silently ignored until this threshold is reached.
 FAIL_THRESHOLD = 3
 
+# Number of consecutive runs a tracker has to leave most of its torrents
+# without an answer before TrackerChecker reports it. That's a day of hourly
+# runs, because nothing on this side can fix it, most outages end sooner, and
+# a check that is already failing can't signal a new alert.
+SILENT_TRACKER_THRESHOLD = 24
+
 # Torrents TrackerChecker skips because their tracker's refusal is already
 # reported upstream, and only upstream can fix it. Left in, one known problem
 # fails every run, and a check that is already failing can't signal a new
-# alert. Use exact torrent names; the distro checkers still cover them.
-# Once a ticket is fixed, delete its entries. Nothing else refers to them,
-# and an empty list is fine. A torrent that is still refused then alerts
-# again after FAIL_THRESHOLD runs.
+# alert. Use exact torrent names; the distro checkers still cover them. A
+# tracker that doesn't answer can be listed too, as the host:port its alert
+# names. Once a ticket is fixed, delete its entries. Nothing else refers to
+# them, and an empty list is fine. A torrent that is still refused then
+# alerts again after FAIL_THRESHOLD runs, and a tracker that still doesn't
+# answer after SILENT_TRACKER_THRESHOLD.
 TRACKER_EXCLUSIONS: frozenset[str] = frozenset({
     # Fedora 45 x86_64 Labs, reported 2026-12-14:
     # https://forge.fedoraproject.org/releng/tickets/issues/13645
@@ -119,6 +127,20 @@ class ErroredTorrent(NamedTuple):
     code: int
     message: str
     id: int
+
+
+class Announce(NamedTuple):
+    """How a torrent's latest finished announce to one tracker went. The
+    time comes first, so that the latest of several is their max()."""
+    when: int
+    # Transmission's or the tracker's own words; "Success" if it worked.
+    result: str
+    succeeded: bool
+    timed_out: bool
+    # What the torrent is doing now, as opposed to then.
+    state: int
+    # The tracker's host:port.
+    host: str
 
 
 class TransmissionInventory(NamedTuple):
@@ -260,15 +282,16 @@ class FailureTracker:
 
     Thread-safety: every counter name belongs to exactly one checker
     thread (Mint owns Linux-Mint/-VERSION/-Supported, Ubuntu owns
-    Ubuntu/Ubuntu-EOL, TrackerChecker owns every "Tracker:" name, the
-    rest own their distro name), so no two threads ever update the same
-    counter, and save() runs once on the main thread after the executor
-    drains. The lock exists for names(): TrackerChecker lists its own
-    counters to retire the ones for recovered or removed torrents, and
-    iterating the shared dict while another thread adds or deletes its
-    key raises RuntimeError. It makes each call atomic, not a sequence
-    of calls: a counter shared between threads would still need its
-    increment and threshold check done as one locked step.
+    Ubuntu/Ubuntu-EOL, TrackerChecker owns every "Tracker:" and
+    "Silent-tracker:" name, the rest own their distro name), so no two
+    threads ever update the same counter, and save() runs once on the
+    main thread after the executor drains. The lock exists for names():
+    TrackerChecker lists its own counters to retire the ones for
+    recovered or removed torrents, and iterating the shared dict while
+    another thread adds or deletes its key raises RuntimeError. It makes
+    each call atomic, not a sequence of calls: a counter shared between
+    threads would still need its increment and threshold check done as
+    one locked step.
     """
 
     def __init__(self, path: Path, threshold: int) -> None:
@@ -2441,7 +2464,7 @@ class DebianChecker(Checker):
 #######################
 
 class TrackerChecker(Checker):
-    """Transmission — torrents their tracker keeps refusing, such as "not authorized"; no answer, or a transient HTTP 5xx, 429 or 408, is ignored.
+    """Transmission — torrents their tracker keeps refusing, such as "not authorized", and trackers that haven't answered for a day.
 
     Here "tracker" means the announce server named inside the .torrent,
     not the download pages the distro checkers read (which this file
@@ -2456,9 +2479,7 @@ class TrackerChecker(Checker):
     non-200 HTTP status. It does so only for a torrent with a single
     tracker, because one dead tracker among several is too common to
     report (libtransmission/announcer.cc, 4.1.5). A multi-tracker
-    torrent's refusals therefore stay invisible here, and so does a
-    tracker that is unreachable or times out, which never sets the error
-    at all.
+    torrent's refusals therefore stay invisible here.
 
     That error is what the tracker once answered, not what it answers
     now. Only a successful announce clears it, so a later try that times
@@ -2492,9 +2513,20 @@ class TrackerChecker(Checker):
     streak -- no error, or only a tracker warning, which arrives with a
     successful answer -- and so does removing the torrent.
 
+    A tracker that doesn't answer never sets the error, so neither the
+    web UI nor the checks above show it. In 2026-12 Debian's tracker left
+    44 of 46 torrents without an answer, and the UI marked only the one it
+    had refused before that. So each run also looks at every torrent's
+    latest announce, and counts the trackers that gave most of their
+    torrents no answer or one of the HTTP answers above. Most, not all,
+    because a struggling tracker still answers now and then. As with
+    refusals, only torrents with a single tracker count. This alerts once
+    per tracker, after SILENT_TRACKER_THRESHOLD consecutive runs.
+
     Torrents named in TRACKER_EXCLUSIONS are skipped whatever the reason
     for the refusal: they aren't announced again, and any streak they had
-    is dropped, so deleting an entry starts its count over.
+    is dropped, so deleting an entry starts its count over. The same goes
+    for a tracker listed there by its host:port.
 
     Alerts:
       TRACKER:NAME: REASON (N consecutive runs) - the tracker has refused
@@ -2504,16 +2536,22 @@ class TrackerChecker(Checker):
           the fresh copy has the same info hash, report the refusal
           upstream; removing a torrent upstream still lists only trades
           this alert for NEW
+      DOWN:HOST:PORT: REASON (N of M torrents, R consecutive runs) - the
+          tracker left most of its torrents without an answer on R
+          consecutive runs; REASON is what most of those got. Check from
+          another network whether it answers there, and report it upstream
+          if it doesn't
       MALFORMED:Transmission-errors - the snapshot's error fields were
           missing or invalid, so no streak was counted or ended
       ERROR:transmission: DETAIL - Transmission couldn't be told to
-          announce a refused torrent again, or be asked how that went, so
-          no streak was counted or ended
+          announce a refused torrent again, or be asked how announces
+          went, so the streaks that depend on it were left alone
     """
 
     # Counter names in the shared failures file are this prefix plus the
     # exact torrent name. No distro counter name contains a colon.
     _COUNTER_PREFIX = 'Tracker:'
+    _SILENT_PREFIX = 'Silent-tracker:'
 
     # tr_stat_errtype values (see _TORRENT_ERROR_CODES).
     _TRACKER_WARNING = 1
@@ -2529,15 +2567,21 @@ class TrackerChecker(Checker):
     # that connected and then timed out sets last_announce_timed_out.
     _NO_CONNECTION = 'Could not connect to tracker'
 
-    # How --info-trackers describes the latest finished announce: each
-    # key in the spelling of the JSON-RPC 2.0 envelope and of the legacy
-    # one (libtransmission/api-compat.cc), and its type.
-    _LATEST_ANNOUNCE = (
+    # Where --info-trackers has the fields of an Announce: each key in the
+    # spelling of the JSON-RPC 2.0 envelope and of the legacy one
+    # (libtransmission/api-compat.cc), and its type.
+    _ANNOUNCE_FIELDS = (
         ('last_announce_time', 'lastAnnounceTime', int),
         ('last_announce_result', 'lastAnnounceResult', str),
         ('last_announce_succeeded', 'lastAnnounceSucceeded', bool),
         ('last_announce_timed_out', 'lastAnnounceTimedOut', bool),
+        ('announce_state', 'announceState', int),
+        ('host', 'host', str),
     )
+
+    # announce_state of a torrent that isn't being announced, normally
+    # because it is paused (tr_tracker_state in libtransmission).
+    _INACTIVE = 0
 
     # Transmission ignores a request to announce within two minutes of the
     # previous announce, so an answer that recent has to do. The other few
@@ -2559,34 +2603,56 @@ class TrackerChecker(Checker):
         status = int(match.group(1))
         return status >= 500 or status in (0, 408, 429)
 
-    def _latest_announce(self, torrent: ErroredTorrent) -> tuple[int, str, bool, bool]:
-        """Return the torrent's latest finished announce, as the values
-        of _LATEST_ANNOUNCE."""
-        # The reply has no name or ID to match rows by, so ask about one
-        # torrent at a time. Transmission cuts the tracker's reason off at
-        # 127 bytes, which can leave half a character at the end.
+    @staticmethod
+    def _one_line(reason: str) -> str:
+        """Bound a reason to one line: it can be the tracker's own text."""
+        return _printable(' '.join(reason.split()))[:200] or 'no reason given'
+
+    @classmethod
+    def _unanswered(cls, announce: Announce) -> bool:
+        """True if the tracker didn't answer, or only that it is overloaded
+        or down."""
+        return (announce.timed_out or announce.result == cls._NO_CONNECTION
+                or cls._is_transient(announce.result))
+
+    def _announces(self, torrents: str) -> list[list[Announce]]:
+        """Return each torrent's latest announce to each of its trackers.
+        Takes what --torrent does: an ID, or "all". The reply has no names
+        or IDs to match torrents by."""
+        # Transmission cuts the tracker's reason off at 127 bytes, which
+        # can leave half a character at the end.
         rows = _rpc_torrents(_transmission_remote(
-            '--json', '--torrent', str(torrent.id), '--info-trackers', errors='replace'))
+            '--json', '--torrent', torrents, '--info-trackers', errors='replace'))
         unusable = ValueError(
-            f'Transmission RPC response has no usable tracker details for torrent {torrent.id}')
-        if len(rows) != 1 or not isinstance(rows[0], dict):
-            raise unusable
-        trackers = rows[0].get('tracker_stats', rows[0].get('trackerStats'))
-        if not isinstance(trackers, list) or not trackers:
-            raise unusable
+            f'Transmission RPC response has no usable tracker details for torrent {torrents}')
         announces = []
-        for tracker in trackers:
-            if not isinstance(tracker, dict):
+        for row in rows:
+            if not isinstance(row, dict):
                 raise unusable
-            announce = tuple(tracker.get(modern, tracker.get(legacy))
-                             for modern, legacy, _ in self._LATEST_ANNOUNCE)
-            if any(type(value) is not kind
-                   for value, (_, _, kind) in zip(announce, self._LATEST_ANNOUNCE)):
+            trackers = row.get('tracker_stats', row.get('trackerStats'))
+            if not isinstance(trackers, list):
                 raise unusable
-            announces.append(announce)
+            announces.append([])
+            for tracker in trackers:
+                if not isinstance(tracker, dict):
+                    raise unusable
+                values = [tracker.get(modern, tracker.get(legacy))
+                          for modern, legacy, _ in self._ANNOUNCE_FIELDS]
+                if any(type(value) is not kind
+                       for value, (_, _, kind) in zip(values, self._ANNOUNCE_FIELDS)):
+                    raise unusable
+                announces[-1].append(Announce(*values))
+        return announces
+
+    def _latest_announce(self, torrent: ErroredTorrent) -> Announce:
+        """Return the torrent's latest announce."""
+        announces = self._announces(str(torrent.id))
+        if len(announces) != 1 or not announces[0]:
+            raise ValueError('Transmission RPC response has no usable tracker details '
+                             f'for torrent {torrent.id}')
         # A torrent showing a tracker error normally has a single tracker,
         # but its list can be edited while the error is showing.
-        return max(announces)
+        return max(announces[0])
 
     def _ask_again(self, torrents: list[ErroredTorrent]) -> tuple[dict[str, str], set[str]]:
         """Have Transmission announce the torrents again, and wait for the
@@ -2610,17 +2676,53 @@ class TrackerChecker(Checker):
             # uses up the time. Don't go by announce_state instead: it
             # stays "queued" once a tracker answers "unregistered torrent",
             # after which Transmission stops trying.
-            when, result, succeeded, timed_out = self._latest_announce(torrent)
-            while when < recent and seconds_left:
+            announce = self._latest_announce(torrent)
+            while announce.when < recent and seconds_left:
                 time.sleep(1)
                 seconds_left -= 1
-                when, result, succeeded, timed_out = self._latest_announce(torrent)
-            if (when < recent or timed_out or result == self._NO_CONNECTION
-                    or self._is_transient(result)):
+                announce = self._latest_announce(torrent)
+            if announce.when < recent or self._unanswered(announce):
                 unanswered.add(torrent.name)
-            elif not succeeded:
-                refused.setdefault(torrent.name, result)
+            elif not announce.succeeded:
+                refused.setdefault(torrent.name, announce.result)
         return refused, unanswered
+
+    def _check_silent_trackers(self) -> None:
+        """Count the runs on which a tracker leaves most of its torrents
+        without an answer, and alert once that has lasted long enough."""
+        trackers: dict[str, list[Announce]] = {}
+        for announces in self._announces('all'):
+            # One dead tracker among several is too common to report. A
+            # paused torrent isn't announced, so its latest one is old. An
+            # excluded tracker is left out like one that is gone, so the
+            # loop below drops its streak.
+            if (len(announces) == 1 and announces[0].state != self._INACTIVE
+                    and announces[0].host not in TRACKER_EXCLUSIONS):
+                trackers.setdefault(announces[0].host, []).append(announces[0])
+
+        for counter in self._failures.names(self._SILENT_PREFIX):
+            if counter.removeprefix(self._SILENT_PREFIX) not in trackers:
+                self._failures.clear(counter)
+
+        for host, announces in sorted(trackers.items()):
+            counter = self._SILENT_PREFIX + host
+            # The time is 0 until the first announce since the daemon
+            # started has finished. With no other torrent to go by, that
+            # says nothing about the tracker.
+            finished = [announce for announce in announces if announce.when]
+            if not finished:
+                continue
+            silent = [announce.result for announce in finished if self._unanswered(announce)]
+            if len(silent) <= len(finished) / 2:
+                self._failures.clear(counter)
+                continue
+            self._failures.increment(counter)
+            runs = self._failures.count(counter)
+            if runs >= SILENT_TRACKER_THRESHOLD:
+                reason = max(sorted(set(silent)), key=silent.count)
+                self.alert(f'DOWN:{_printable(host)}: {self._one_line(reason)} '
+                           f'({len(silent)} of {len(finished)} torrents, '
+                           f'{runs} consecutive runs)')
 
     def check(self) -> None:
         if self._errored_torrents is None:
@@ -2663,10 +2765,14 @@ class TrackerChecker(Checker):
             counter = self._COUNTER_PREFIX + name
             self._failures.increment(counter)
             if self._failures.at_threshold(counter):
-                # The reason is the tracker's own text: one line, bounded.
-                reason = _printable(' '.join(message.split()))[:200] or 'no reason given'
                 runs = self._failures.count(counter)
-                self.alert(f'TRACKER:{_printable(name)}: {reason} ({runs} consecutive runs)')
+                self.alert(f'TRACKER:{_printable(name)}: {self._one_line(message)} '
+                           f'({runs} consecutive runs)')
+
+        try:
+            self._check_silent_trackers()
+        except _TRANSMISSION_ERRORS as e:
+            self.alert(_transmission_alert(e))
 
 
 ########
@@ -2826,6 +2932,10 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
             '  EXCEPTION:<cls> a checker crashed unexpectedly (details follow)\n'
             '  DOWN:<domain>   fetches from that upstream domain keep failing; the\n'
             '                  reason and consecutive-failure count follow\n'
+            '  DOWN:<host:port>\n'
+            '                  that tracker left most of its torrents without an\n'
+            f'                  answer on {SILENT_TRACKER_THRESHOLD} or more consecutive runs; what most\n'
+            '                  of those got and the counts follow\n'
             '  DOWN:Ubuntu-EOL (ubuntu.com)\n'
             '                  the support-schedule fetch failed or was served\n'
             '                  from an expired cache, and the cached schedule\n'

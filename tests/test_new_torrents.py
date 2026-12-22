@@ -128,16 +128,17 @@ def http_wire_response(body, headers):
     return response
 
 
-def tracker_reply(when, result, succeeded=False, timed_out=False, modern=True):
+def tracker_reply(when, result, succeeded=False, timed_out=False, modern=True,
+                  host='bttracker.debian.org:6969', state=1):
     """What transmission-remote --json --torrent ID --info-trackers prints
     for one torrent with one tracker, as captured from 4.1.5: when the
     latest announce finished, and how. The reply names neither the torrent
     nor its ID. An older daemon answers in the legacy envelope with
     camelCase keys (libtransmission/api-compat.cc)."""
     tracker = {
-        'announce': 'http://bttracker.debian.org:6969/announce', 'announce_state': 1,
+        'announce': f'http://{host}/announce', 'announce_state': state,
         'download_count': -1, 'downloader_count': -1, 'has_announced': True,
-        'has_scraped': True, 'host': 'bttracker.debian.org:6969', 'id': 0,
+        'has_scraped': True, 'host': host, 'id': 0,
         'is_backup': False, 'last_announce_peer_count': 0,
         'last_announce_result': result, 'last_announce_start_time': 0,
         'last_announce_succeeded': succeeded, 'last_announce_time': when,
@@ -146,7 +147,7 @@ def tracker_reply(when, result, succeeded=False, timed_out=False, modern=True):
         'last_scrape_time': 1797949820, 'last_scrape_timed_out': False,
         'leecher_count': -1, 'next_announce_time': 1797957035,
         'next_scrape_time': 1797951620,
-        'scrape': 'http://bttracker.debian.org:6969/scrape', 'scrape_state': 1,
+        'scrape': f'http://{host}/scrape', 'scrape_state': 1,
         'seeder_count': -1, 'sitename': 'debian', 'tier': 0,
     }
     if modern:
@@ -158,6 +159,14 @@ def tracker_reply(when, result, succeeded=False, timed_out=False, modern=True):
 
     return {'result': 'success', 'arguments': {'torrents': [
         {'trackerStats': [{camel(key): value for key, value in tracker.items()}]}]}}
+
+
+def tracker_rows(reply):
+    """The list of torrents in a tracker_reply()."""
+    return (reply.get('result') if 'jsonrpc' in reply else reply['arguments'])['torrents']
+
+
+ALL_TRACKERS = ['--json', '--torrent', 'all', '--info-trackers']
 
 
 class TestTransmissionInventory(unittest.TestCase):
@@ -3900,6 +3909,9 @@ class FakeTransmission:
         self.delay = 1
         self.modern = True
         self.torrents = {}
+        # What it says about the trackers of all its torrents: for each
+        # torrent a list with the arguments of tracker_reply() per tracker.
+        self.everything = []
         # Every command, without the program's path.
         self.calls = []
         test.enterContext(patch('time.time', side_effect=lambda: self.now + 0.5))
@@ -3917,6 +3929,13 @@ class FakeTransmission:
         self.torrents[torrent_id] = {
             'latest': (self.now - age, *old), 'new': new, 'paused': paused, 'due': None}
 
+    def _row(self, trackers):
+        """One torrent in the reply about all of them."""
+        key = 'tracker_stats' if self.modern else 'trackerStats'
+        return {key: [tracker_rows(tracker_reply(**{'when': self.now - 600, **tracker},
+                                                 modern=self.modern))[0][key][0]
+                      for tracker in trackers]}
+
     def transmission_remote(self, command, **options):
         self.test.assertEqual(command[0], nt.TRANSMISSION_REMOTE)
         # A tracker's reason can be cut in the middle of a character.
@@ -3932,6 +3951,10 @@ class FakeTransmission:
                 if not torrent['paused'] and self.now - 1 - torrent['latest'][0] >= 120:
                     torrent['due'] = self.now + self.delay
             return subprocess.CompletedProcess(command, 0, stdout='', stderr='')
+        if command[1:] == ALL_TRACKERS:
+            reply = tracker_reply(0, '', modern=self.modern)
+            tracker_rows(reply)[:] = [self._row(trackers) for trackers in self.everything]
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(reply), stderr='')
         self.test.assertEqual([*command[1:3], *command[4:]],
                               ['--json', '--torrent', '--info-trackers'])
         torrent = self.torrents[int(command[3])]
@@ -4239,18 +4262,21 @@ class TestTrackerChecker(unittest.TestCase):
                 ['--json', '--torrent', '102', '--info-trackers'],
                 ['--json', '--torrent', '102', '--info-trackers'],
                 ['--json', '--torrent', '104', '--info-trackers'],
+                ALL_TRACKERS,
             ])
 
-    def test_transmission_is_left_alone_when_nothing_is_refused(self):
+    def test_nothing_is_announced_again_when_nothing_is_refused(self):
         self._exclude('excluded.iso')
-        for rows in ((), (None,),
-                     (('excluded.iso', 2, self.REFUSAL),
-                      ('overloaded.iso', 2, self.TRANSIENT[2]),
-                      ('missing.iso', 3, 'No data found!'),
-                      ('warned.iso', 1, 'announce interval too short'))):
+        for rows in ((), (('excluded.iso', 2, self.REFUSAL),
+                          ('overloaded.iso', 2, self.TRANSIENT[2]),
+                          ('missing.iso', 3, 'No data found!'),
+                          ('warned.iso', 1, 'announce interval too short'))):
             with self.subTest(rows=rows):
                 self._run(*rows)
-                self.assertEqual(self.daemon.calls, [])
+                self.assertEqual(self.daemon.calls, [ALL_TRACKERS])
+        # Something is wrong with the daemon's answers: don't ask for more.
+        self._run(None)
+        self.assertEqual(self.daemon.calls, [])
 
     def test_slow_answers_are_waited_for_together(self):
         """Transmission gives an announce 45 seconds, and may let a scrape
@@ -4347,7 +4373,8 @@ class TestTrackerChecker(unittest.TestCase):
         for field, *invalid in (('last_announce_time', None, '1797949830', 1797949830.0, True),
                                 ('last_announce_result', None, 5),
                                 ('last_announce_succeeded', None, 0),
-                                ('last_announce_timed_out', None, 'no')):
+                                ('last_announce_timed_out', None, 'no'),
+                                ('announce_state', None, '1', True), ('host', None, 5)):
             unusable[f'no {field}'] = reply(
                 {key: value for key, value in good.items() if key != field})
             for value in invalid:
@@ -4372,6 +4399,206 @@ class TestTrackerChecker(unittest.TestCase):
                     self.assertIn('no usable tracker details for torrent 101', alert)
                 self.assertEqual(self.daemon.run.call_count, len(steps))
                 self.assertEqual(json.loads(self.state.read_text()), before)
+
+
+class TestSilentTrackers(unittest.TestCase):
+    """Trackers that leave most of their torrents without an answer."""
+
+    HOST = 'bttracker.debian.org:6969'
+    TIMED_OUT = {'result': 'Tracker did not respond', 'timed_out': True}
+    NO_CONNECTION = {'result': 'Could not connect to tracker'}
+    ACCEPTED = {'result': 'Success', 'succeeded': True}
+    REFUSED = {'result': 'torrent not found'}
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.state = self.tmp / 'failures.json'
+        self.daemon = FakeTransmission(self)
+        self.enterContext(patch.object(nt, 'TRACKER_EXCLUSIONS', frozenset()))
+
+    def _run(self, *announces, errored=()):
+        """One hourly run with a torrent for each of these latest announces,
+        each to a single tracker unless it is a list."""
+        self.daemon.now += 3600
+        self.daemon.calls.clear()
+        self.daemon.everything = [
+            announce if isinstance(announce, list) else [announce] for announce in announces]
+        failures = nt.FailureTracker(self.state, nt.FAIL_THRESHOLD)
+        c = make_checker(nt.TrackerChecker, self.tmp, failures=failures, errored_torrents=errored)
+        c.check()
+        failures.save()
+        return c.updates
+
+    def _start(self, runs, host=HOST):
+        """Start from a streak of this many runs."""
+        self.state.write_text(json.dumps({f'Silent-tracker:{host}': runs}))
+
+    def _count(self, host=HOST):
+        return nt.FailureTracker(self.state, nt.FAIL_THRESHOLD).count(f'Silent-tracker:{host}')
+
+    def test_alerts_once_per_tracker_after_a_day_of_silence(self):
+        """2026-12-22: 43 of the mirror's 46 Debian torrents had timed out
+        and one couldn't connect, while Transmission's web interface marked
+        a single one, for an earlier refusal."""
+        announces = [self.TIMED_OUT] * 43 + [self.NO_CONNECTION] + [self.ACCEPTED] * 2
+        for modern in (True, False):
+            with self.subTest(modern=modern):
+                self.daemon.modern = modern
+                self.state.unlink(missing_ok=True)
+                for runs in range(1, 27):
+                    self.assertEqual(self._run(*announces), set() if runs < 24 else {
+                        f'DOWN:{self.HOST}: Tracker did not respond '
+                        f'(44 of 46 torrents, {runs} consecutive runs)'})
+                self.assertEqual(self.daemon.calls, [ALL_TRACKERS])
+
+    def test_only_a_tracker_that_fails_most_torrents_is_silent(self):
+        for failed, answered, count in ((1, 0, 24), (2, 0, 24), (2, 1, 24), (24, 22, 24),
+                                        (0, 1, 0), (1, 1, 0), (1, 2, 0), (23, 23, 0)):
+            with self.subTest(failed=failed, answered=answered):
+                self._start(23)
+                updates = self._run(*[self.TIMED_OUT] * failed, *[self.ACCEPTED] * answered)
+                self.assertEqual(self._count(), count)
+                self.assertEqual(len(updates), 1 if count else 0)
+
+    def test_what_counts_as_an_answer(self):
+        """The same as for a refused torrent: a refusal is an answer, and
+        an overloaded tracker's isn't."""
+        for announce in (self.TIMED_OUT, self.NO_CONNECTION,
+                         {'result': 'Could not connect to tracker', 'timed_out': True},
+                         *({'result': result} for result in TestTrackerChecker.TRANSIENT)):
+            with self.subTest(announce=announce):
+                self._start(23)
+                self.assertEqual(self._run(announce), {
+                    f"DOWN:{self.HOST}: {announce['result']} "
+                    '(1 of 1 torrents, 24 consecutive runs)'})
+        for announce in (self.ACCEPTED, self.REFUSED,
+                         {'result': 'announce slower', 'succeeded': True},
+                         {'result': 'Tracker HTTP response 404 (Not Found)'},
+                         {'result': 'Tracker hat nicht geantwortet'}):
+            with self.subTest(announce=announce):
+                self._start(23)
+                self.assertEqual(self._run(announce), set())
+                self.assertEqual(self._count(), 0)
+
+    def test_reason_is_what_most_of_the_unanswered_got(self):
+        self._start(40)
+        overloaded = {'result': 'Tracker HTTP response 503 (Service Unavailable)'}
+        (alert,) = self._run(self.TIMED_OUT, overloaded, self.NO_CONNECTION, overloaded,
+                             self.ACCEPTED, self.ACCEPTED, self.ACCEPTED)
+        self.assertEqual(alert, f'DOWN:{self.HOST}: Tracker HTTP response 503 (Service '
+                                'Unavailable) (4 of 7 torrents, 41 consecutive runs)')
+        # A tie is settled the same way whatever order the torrents are in.
+        self.assertEqual(len({min(self._run(*order)).split('(')[0] for order in (
+            (self.TIMED_OUT, self.NO_CONNECTION), (self.NO_CONNECTION, self.TIMED_OUT))}), 1)
+
+    def test_alert_is_one_line(self):
+        self._start(23, host='odd\x1b.example:80')
+        self.assertEqual(
+            self._run({'result': 'Tracker HTTP response 503 (over\nloaded)',
+                       'host': 'odd\x1b.example:80'}),
+            {'DOWN:odd\\x1b.example:80: Tracker HTTP response 503 (over loaded) '
+             '(1 of 1 torrents, 24 consecutive runs)'})
+
+    def test_torrents_that_say_nothing_about_a_tracker_are_left_out(self):
+        """One dead tracker among several is too common to report, a paused
+        torrent isn't announced, and one without trackers has none."""
+        paused = {**self.TIMED_OUT, 'state': 0}
+        several = [self.TIMED_OUT, {**self.TIMED_OUT, 'host': 'tracker.example.org:80'}]
+        not_yet = {'when': 0, 'result': ''}
+        self._start(23)
+        self.assertEqual(self._run(paused, several, []), set())
+        self.assertEqual(json.loads(self.state.read_text()), {})
+        self._start(23)
+        self.assertEqual(
+            self._run(paused, paused, several, several, [], not_yet, not_yet, not_yet,
+                      self.TIMED_OUT, self.TIMED_OUT, self.ACCEPTED),
+            {f'DOWN:{self.HOST}: Tracker did not respond (2 of 3 torrents, 24 consecutive runs)'})
+
+    def test_streak_is_kept_while_nothing_has_finished_announcing(self):
+        """Such as right after the daemon started, with a tracker that takes
+        its 45 seconds to time out: no news either way."""
+        not_yet = {'when': 0, 'result': ''}
+        self._start(23)
+        self.assertEqual(self._run(not_yet, not_yet), set())
+        self.assertEqual(self._count(), 23)
+        self.assertEqual(len(self._run(not_yet, self.TIMED_OUT)), 1)
+
+    def test_trackers_are_counted_separately(self):
+        other = 'torrent.fedoraproject.org:6969'
+        for _ in range(23):
+            self._run(self.TIMED_OUT, {**self.ACCEPTED, 'host': other})
+        self.assertEqual((self._count(), self._count(other)), (23, 0))
+        self.assertEqual(
+            self._run(self.TIMED_OUT, {**self.TIMED_OUT, 'host': other}),
+            {f'DOWN:{self.HOST}: Tracker did not respond (1 of 1 torrents, 24 consecutive runs)'})
+        self.assertEqual(self._run(self.ACCEPTED, {**self.TIMED_OUT, 'host': other}), set())
+        self.assertEqual((self._count(), self._count(other)), (0, 2))
+
+    def test_streak_ends_when_the_trackers_torrents_are_gone(self):
+        self._start(30)
+        self.assertEqual(self._run(), set())
+        self.assertEqual(self._count(), 0)
+
+    def test_excluded_tracker_is_skipped_and_its_streak_is_dropped(self):
+        self.enterContext(patch.object(nt, 'TRACKER_EXCLUSIONS', frozenset({self.HOST})))
+        self._start(30)
+        other = 'bttracker.debian.org:80'
+        self.assertEqual(self._run(self.TIMED_OUT, {**self.TIMED_OUT, 'host': other}), set())
+        self.assertEqual((self._count(), self._count(other)), (0, 1))
+
+    def test_refusals_and_silence_are_counted_apart(self):
+        """The same run can count both, and neither ends the other."""
+        name = 'debian-13.8.0-amd64-netinst.iso'
+        self.state.write_text(json.dumps({f'Tracker:{name}': 7, f'Silent-tracker:{self.HOST}': 30}))
+        self.daemon.hold(5, ('torrent not found',), ('torrent not found',))
+        self.assertEqual(
+            self._run(self.REFUSED, self.TIMED_OUT, self.TIMED_OUT,
+                      errored=(nt.ErroredTorrent(name, 2, 'torrent not found', 5),)),
+            {f'TRACKER:{name}: torrent not found (8 consecutive runs)',
+             f'DOWN:{self.HOST}: Tracker did not respond (2 of 3 torrents, 31 consecutive runs)'})
+        self.assertEqual(self.daemon.calls[-1], ALL_TRACKERS)
+        self.assertEqual(json.loads(self.state.read_text()),
+                         {f'Tracker:{name}': 8, f'Silent-tracker:{self.HOST}': 31})
+
+    def test_failed_lookup_alerts_and_leaves_the_streaks_alone(self):
+        good = tracker_rows(tracker_reply(self.daemon.now, 'Success', True))[0]
+
+        def reply(*rows):
+            return json.dumps({'jsonrpc': '2.0', 'id': 12, 'result': {'torrents': list(rows)}})
+
+        self.daemon.hold(5, ('torrent not found',), ('torrent not found',))
+        errored = (nt.ErroredTorrent('a.iso', 2, 'torrent not found', 5),)
+        for label, outcome in {
+            'hung daemon': subprocess.TimeoutExpired('transmission-remote',
+                                                     nt.TRANSMISSION_TIMEOUT),
+            'exit 1': (1, reply(good), 'Connection refused'),
+            'not JSON': (0, 'nonsense', ''),
+            'row not an object': (0, reply(good, None), ''),
+            'no tracker list': (0, reply(good, {}), ''),
+            'tracker not an object': (0, reply(good, {'tracker_stats': [None]}), ''),
+            'no host': (0, reply(good, {'tracker_stats': [
+                {key: value for key, value in good['tracker_stats'][0].items()
+                 if key != 'host'}]}), ''),
+        }.items():
+            with self.subTest(label):
+                before = {'Tracker:a.iso': 7, f'Silent-tracker:{self.HOST}': 30}
+                self.state.write_text(json.dumps(before))
+
+                def transmission_remote(command, **options):
+                    if command[1:] != ALL_TRACKERS:
+                        return self.daemon.transmission_remote(command, **options)
+                    if isinstance(outcome, Exception):
+                        raise outcome
+                    return subprocess.CompletedProcess(command, *outcome)
+
+                self.daemon.run.side_effect = transmission_remote
+                alerts = sorted(self._run(errored=errored))
+                self.assertEqual(len(alerts), 2, alerts)
+                self.assertTrue(alerts[0].startswith('ERROR:transmission: '), alerts)
+                self.assertEqual(alerts[1], 'TRACKER:a.iso: torrent not found (8 consecutive runs)')
+                self.assertEqual(json.loads(self.state.read_text()),
+                                 {**before, 'Tracker:a.iso': 8})
 
 
 # main() guard tests
@@ -4653,7 +4880,35 @@ class TestMain(unittest.TestCase):
             ['--torrent', '31', '--reannounce'],
             ['--json', '--torrent', '31', '--info-trackers'],
             ['--json', '--torrent', '31', '--info-trackers'],
+            ALL_TRACKERS,
         ] * 5)
+
+    def test_silent_tracker_alerts_through_main_after_a_day(self):
+        """End to end, in the legacy envelope's spelling, and without any
+        torrent showing an error."""
+        self.iso_dir.mkdir()
+        daemon = FakeTransmission(self)
+        daemon.modern = False
+
+        def transmission_remote(command, **options):
+            if '--list' not in command:
+                return daemon.transmission_remote(command, **options)
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(
+                {'result': 'success', 'arguments': {'torrents': [
+                    {'id': 1, 'name': 'debian.iso', 'error': 0, 'errorString': ''}]}}), stderr='')
+
+        daemon.run.side_effect = transmission_remote
+        silent = [[{'result': 'Tracker did not respond', 'timed_out': True}]]
+        outputs = []
+        for daemon.everything in [silent] * 25 + [[[{'result': 'Success', 'succeeded': True}]]]:
+            out = io.StringIO()
+            with patch('sys.stdout', out):
+                outputs.append((self._run_main(argv=['tracker']), out.getvalue()))
+        self.assertEqual(outputs, [(0, '')] * 23 + [
+            (1, 'DOWN:bttracker.debian.org:6969: Tracker did not respond '
+                f'(1 of 1 torrents, {runs} consecutive runs)\n') for runs in (24, 25)
+        ] + [(0, '')])
+        self.assertEqual(json.loads((self.tmp / 'failures.json').read_text()), {})
 
     def test_missing_rsync_returns_1(self):
         """When rsync is not installed, main() bails out and returns 1."""
@@ -4854,6 +5109,8 @@ class TestMain(unittest.TestCase):
         self.assertIn('TRACKER:<name>', out)
         self.assertIn('HTTP 5xx, 429 and 408 answers', out)
         self.assertIn('Runs that got no answer', out)
+        self.assertIn('DOWN:<host:port>', out)
+        self.assertIn(f'on {nt.SILENT_TRACKER_THRESHOLD} or more consecutive runs', out)
 
     def test_unknown_checker_name_is_usage_error_before_lock(self):
         """An unknown checker name is a usage error (exit 2, valid

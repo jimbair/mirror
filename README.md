@@ -39,13 +39,14 @@ python3.11 new-torrents.py mint --verbose  # one checker, with live progress
 The checkers are `alma`, `arch`, `cachy`, `debian`, `fedora`, `mint`,
 `proxmox`, `tracker` and `ubuntu`; names are case-insensitive, and class names
 such as `MintChecker` work too. `tracker` checks the torrents themselves
-rather than a distribution, reporting the ones their tracker keeps refusing.
+rather than a distribution, reporting the ones their tracker keeps refusing
+and the trackers that have stopped answering.
 Alerts go to stdout, one per line. Progress goes to stderr and is shown by
 default when stderr is a terminal.
 
 | Exit code | Meaning |
 | --- | --- |
-| `0` | Clean run (including fetch failures and tracker refusals below the alert threshold), or a successful self-update. |
+| `0` | Clean run (including fetch failures, tracker refusals and silent trackers below the alert threshold), or a successful self-update. |
 | `1` | Alerts, an operational or update error, or another run holding the lock. |
 | `2` | Invalid command-line arguments. |
 
@@ -62,6 +63,7 @@ cover a whole release instead of repeating for each file.
 | `MISSING:<glob>` | No local files match that distro's expected glob. |
 | `MALFORMED:<source>` | Upstream metadata is unusable or incomplete. Usable parts are still checked, but incomplete data never triggers a removal alert. `MALFORMED:Transmission-errors` means Transmission's own error fields were unreadable. |
 | `DOWN:<domain>` | Three fetches in a row from that source failed; the reason and count follow. |
+| `DOWN:<host:port>` | A tracker left most of its torrents without an answer, or with a temporary error such as HTTP 503, on 24 runs in a row; what most of those got and the counts follow. |
 | `DOWN:Ubuntu-EOL (ubuntu.com)` | Ubuntu's support schedule couldn't be fetched (a stale copy from ubuntu.com's cache counts as a failure), and the cached schedule is missing, at least 72 hours old, or future-dated. Can fire on the first failure. |
 | `TRACKER:<torrent>` | The torrent's tracker refused it on three runs in a row, for example as not authorized; the reason and count follow. Runs that got no answer never count, nor do temporary errors such as HTTP 503. |
 | `UNSAFE:<name>` | An upstream name would resolve outside the download directory. |
@@ -88,12 +90,20 @@ copy is refused too, the tracker is out of step with the distribution's own
 download page, so report it upstream. To silence the alert until it's fixed,
 commit the torrent's name to `TRACKER_EXCLUSIONS` in `new-torrents.py`, and
 delete it again afterwards. Removing the torrent instead turns the alert into
-`NEW:` for as long as the distribution offers it. Torrents that list more
-than one tracker aren't checked.
+`NEW:` for as long as the distribution offers it.
+
+Transmission's web interface marks refusals, but not trackers that don't
+answer. So the tracker check also looks at how every torrent's latest announce
+went. When it raises `DOWN:` for a tracker, check from another network whether
+the tracker answers there. If it doesn't, only its operator can fix it: report
+it upstream, and to silence the alert until then, commit the tracker's
+`host:port` to `TRACKER_EXCLUSIONS`.
+
+Both checks leave out torrents that list more than one tracker.
 
 Runtime state lives in `~/.config/new-torrents/`: `lock` keeps runs from
-overlapping, `failures.json` counts consecutive fetch failures per source and
-consecutive tracker refusals per torrent, and `ubuntu-eol.json` and
+overlapping, `failures.json` counts consecutive fetch failures per source,
+refusals per torrent and silent runs per tracker, and `ubuntu-eol.json` and
 `mint-supported.json` cache the support data.
 
 In production the checker runs hourly from cron, and the cron wrapper turns
