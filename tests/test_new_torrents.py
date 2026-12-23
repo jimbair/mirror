@@ -1982,12 +1982,10 @@ class TestCachyChecker(unittest.TestCase):
         return c.updates
 
     def test_new_release_alerts(self):
-        updates = self._run()
-        self.assertIn('NEW:CachyOS-241201', updates)
+        self.assertEqual(self._run(), {f'NEW:{iso}' for iso in CACHY_ISOS})
 
     def test_no_alert_when_in_status(self):
-        updates = self._run(status=' '.join(CACHY_ISOS))
-        self.assertNotIn('NEW:CachyOS-241201', updates)
+        self.assertEqual(self._run(status=' '.join(CACHY_ISOS)), set())
 
     def test_stale_iso_alerted(self):
         old = self.tmp / 'cachyos-kde-linux-231101.iso'
@@ -1999,45 +1997,36 @@ class TestCachyChecker(unittest.TestCase):
         updates = self._run(page='<html>no torrents here</html>')
         self.assertIn('MALFORMED:cachyos.org', updates)
 
-    def test_release_date_sorts_numerically_not_lexicographically(self):
-        """A bare sorted() over the extracted date strings matches
-        chronological order only while every release keeps the same-width
-        YYMMDD form: an 8-digit YYYYMMDD value compares BELOW every
-        existing 6-digit string ('20260101' < '241201' since '0' < '4'),
-        which would silently make the older release read as current and
-        stamp NEW alerts with a stale version. The numeric ver_key sort
-        survives any width change."""
-        page = (
-            'torrent_url&quot;:[0,&quot;https://cdn.cachyos.org/ISO/260101/'
-            'cachyos-kde-linux-20260101.torrent&quot;\n'
-            'torrent_url&quot;:[0,&quot;https://cdn.cachyos.org/ISO/241201/'
-            'cachyos-gnome-linux-241201.torrent&quot;\n'
-        )
-        updates = self._run(page=page)
-        self.assertEqual(updates, {'NEW:CachyOS-20260101'})
+    def test_missing_edition_is_named_with_its_own_date(self):
+        """Editions are released on their own dates. The alert used to have
+        the newest date on the page, so with desktop mirrored and handheld
+        missing, it named a release that was already there."""
+        desktop = 'cachyos-desktop-linux-261123.iso'
+        handheld = 'cachyos-handheld-linux-260628.iso'
+        page = ''.join(
+            'torrent_url&quot;:[0,&quot;https://cdn.cachyos.org/ISO/'
+            f'{iso.removesuffix(".iso")}.torrent&quot;\n' for iso in (desktop, handheld))
+        for have, missing in ((desktop, handheld), (handheld, desktop)):
+            with self.subTest(missing=missing):
+                self.assertEqual(self._run(status=have, page=page), {f'NEW:{missing}'})
 
-    def test_unparseable_edition_name_alerts_malformed_not_empty_version(self):
+    def test_unparseable_edition_name_alerts_malformed_and_still_names_it(self):
         """A compound edition name with an internal hyphen (e.g. a
         hypothetical 'desktop-gnome' spin) is captured fine by the
-        torrent_url regex ([^&]+, any non-& char), but defeats the
-        release_dates regex's single-segment [^-]+. This used to silently
-        produce 'NEW:CachyOS-' with an empty version suffix instead of
-        flagging the page as unparseable."""
+        torrent_url regex ([^&]+, any non-& char), but isn't of the usual
+        form with a single-segment edition and a date. Flag that the naming
+        has changed, and still say which file is missing."""
         page = (
             'torrent_url&quot;:[0,&quot;https://cdn.cachyos.org/ISO/241201/'
             'cachyos-desktop-gnome-linux-241201.torrent&quot;\n'
         )
-        updates = self._run(page=page)
-        self.assertIn('MALFORMED:cachyos.org', updates)
-        self.assertFalse(
-            any(u == 'NEW:CachyOS-' for u in updates),
-            f'Unexpected empty-version alert: {updates}',
-        )
+        self.assertEqual(self._run(page=page), {
+            'MALFORMED:cachyos.org', 'NEW:cachyos-desktop-gnome-linux-241201.iso'})
 
     def test_unparseable_edition_name_still_catches_orphan(self):
         """The MALFORMED guard above must not throw away detection it
         doesn't need to sacrifice: upstream_isos itself parsed fine (real
-        filenames), only the release-date extraction failed, so a
+        filenames), only their form is unusual, so a
         genuinely orphaned local file for that same edition should still
         be caught -- alongside the MALFORMED signal, not instead of it."""
         page = (
@@ -5722,7 +5711,8 @@ class TestUpstreamFixtures(unittest.TestCase):
         c = make_checker(nt.CachyChecker, self.iso_dir)
         c.fetch = fake_fetch_fn(c, self._fixture('cachyos-torrent-props.txt'))
         c.check()
-        self.assertEqual(c.updates, {'NEW:CachyOS-260809'})
+        self.assertEqual(c.updates, {'NEW:cachyos-desktop-linux-260809.iso',
+                                     'NEW:cachyos-handheld-linux-260628.iso'})
 
 
 if __name__ == '__main__':

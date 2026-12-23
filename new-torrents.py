@@ -1211,7 +1211,7 @@ class CachyChecker(Checker):
     """CachyOS — the current release from cachyos.org/download/; superseded local ISOs go stale.
 
     Alerts:
-      NEW:CachyOS-YYMMDD          - current release not present on local disk
+      NEW:cachyos-EDITION.iso     - current ISO not present on local disk
       ORPHAN:cachyos-EDITION.iso  - current ISO on disk but unknown to transmission
       STALE:cachyos-OLD.iso       - local ISO superseded by the current release
       MALFORMED:cachyos.org       - page returned no torrent URLs
@@ -1238,33 +1238,23 @@ class CachyChecker(Checker):
             self.alert('MALFORMED:cachyos.org')
             return
 
-        release_dates = sorted({
-            m
-            for iso in upstream_isos
-            for m in re.findall(r'cachyos-[^-]+-linux-(\d+)\.iso', iso)
-        })
-        # upstream_isos parsed fine, but if none of those names also yielded
-        # a release date (e.g. a compound edition name like "desktop-gnome"
-        # defeats the single-segment [^-]+ here), don't silently fall back
-        # to an empty version string in the alert. Unlike the upstream_isos
-        # guard above, this doesn't return early: the per-file ORPHAN/STALE
-        # checks below only need real filenames, which we do have, so
-        # bailing out entirely would throw away detection they can still
-        # correctly do. UNKNOWN keeps any resulting NEW: alert honest about
-        # why, rather than blank.
-        # Numeric sort key: bare sorted() compares these strings
-        # lexicographically, which only tracks chronology while every
-        # release shares the same-width YYMMDD form -- an 8-digit YYYYMMDD
-        # switch would sort BELOW every existing 6-digit value ('2026...'
-        # < '2412...'), silently making an older release read as current.
-        if not release_dates:
+        # upstream_isos parsed fine, but if none of those names has the
+        # usual form with a release date (e.g. a compound edition name like
+        # "desktop-gnome" defeats the single-segment [^-]+ here), the naming
+        # has changed, so say so. Unlike the upstream_isos guard above, this
+        # doesn't return early: the per-file checks below only need real
+        # filenames, which we do have, so bailing out entirely would throw
+        # away detection they can still correctly do.
+        if not any(re.fullmatch(r'cachyos-[^-]+-linux-\d+\.iso', iso)
+                   for iso in upstream_isos):
             self.alert('MALFORMED:cachyos.org')
-            current_release = 'UNKNOWN'
-        else:
-            current_release = max(release_dates, key=ver_key)
 
+        # Name the missing file itself. Editions are released on their own
+        # dates (2026-12-23: desktop 261123, handheld 260628), so an alert
+        # with the newest date on the page can name a release that is
+        # already mirrored while a different edition is the one missing.
         for iso in upstream_isos:
-            self.check_iso(iso, f'NEW:CachyOS-{current_release}')
+            self.check_iso(iso)
 
         upstream_set = set(upstream_isos)
         for path in self.iso_dir.glob('cachyos-*.iso'):
