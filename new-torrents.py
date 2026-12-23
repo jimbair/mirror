@@ -117,12 +117,12 @@ class StaleResponseError(ValueError):
     Checker._STALE_IS_FAILURE_NAMES)."""
 
 
-class ErroredTorrent(NamedTuple):
-    """A torrent whose Transmission error field is set: the code (see
-    _TORRENT_ERROR_CODES), Transmission's message, which for a tracker
-    error is the tracker's own answer exactly as received, and the ID
-    that transmission-remote --torrent takes. The daemon renumbers its
-    torrents when it restarts, so an ID is only good within one run."""
+class TorrentState(NamedTuple):
+    """What Transmission's list says about a torrent's errors: the code
+    (see _TORRENT_ERROR_CODES), Transmission's message, which for a
+    tracker error is the tracker's own answer exactly as received, and
+    the ID that transmission-remote --torrent takes. The daemon renumbers
+    its torrents when it restarts, so an ID is only good within one run."""
     name: str
     code: int
     message: str
@@ -148,11 +148,11 @@ class TransmissionInventory(NamedTuple):
     read-only by every checker thread."""
     # Exact names of every torrent, whatever its status.
     names: frozenset[str]
-    # Torrents with a non-zero error code, sorted. None when any row's
-    # error fields were missing or invalid: the names stay usable, but an
+    # Every torrent's error state, sorted. None when any row's error
+    # fields or ID were missing or invalid: the names stay usable, but an
     # unreadable error must never pass for "no error" (TrackerChecker
     # would retire every refusal it is counting).
-    errored: tuple[ErroredTorrent, ...] | None
+    states: tuple[TorrentState, ...] | None
 
 
 # Transmission's tr_stat_errtype (libtransmission/transmission.h):
@@ -205,8 +205,8 @@ def _parse_transmission_inventory(output: str) -> TransmissionInventory:
     """Validate a complete RPC inventory: exact torrent names, plus the
     error state --list returns for each torrent."""
     names = set()
-    errored = []
-    errors_readable = True
+    states = []
+    states_readable = True
     for torrent in _rpc_torrents(output):
         if (not isinstance(torrent, dict)
                 or not isinstance(torrent.get('name'), str) or not torrent['name']):
@@ -219,25 +219,23 @@ def _parse_transmission_inventory(output: str) -> TransmissionInventory:
         # legacy envelope errorString (libtransmission/api-compat.cc).
         # Error fields only feed TrackerChecker, so a bad one does not
         # invalidate the names the distro checkers compare against; it
-        # makes the error state unknown instead, never "no error".
+        # makes the error state unknown instead, never "no error". So does
+        # an unusable ID: without it, TrackerChecker can't look up how a
+        # torrent's announces went or have it announced again.
         code = torrent.get('error')
         message = torrent.get('error_string', torrent.get('errorString'))
+        torrent_id = torrent.get('id')
         if (not isinstance(code, int) or isinstance(code, bool)
-                or code not in _TORRENT_ERROR_CODES or not isinstance(message, str)):
-            errors_readable = False
-        elif code:
-            # TrackerChecker can't have a torrent announced again without
-            # its ID, so an unusable one also makes the state unknown.
-            torrent_id = torrent.get('id')
-            if (not isinstance(torrent_id, int) or isinstance(torrent_id, bool)
-                    or torrent_id < 1):
-                errors_readable = False
-            else:
-                errored.append(ErroredTorrent(torrent['name'], code, message, torrent_id))
+                or code not in _TORRENT_ERROR_CODES or not isinstance(message, str)
+                or not isinstance(torrent_id, int) or isinstance(torrent_id, bool)
+                or torrent_id < 1):
+            states_readable = False
+        else:
+            states.append(TorrentState(torrent['name'], code, message, torrent_id))
     # An empty list is a valid inventory. Preserve spaces, Unicode and HTML
     # characters in names, and share one immutable snapshot across threads.
     return TransmissionInventory(
-        frozenset(names), tuple(sorted(errored)) if errors_readable else None)
+        frozenset(names), tuple(sorted(states)) if states_readable else None)
 
 
 # Everything a failed transmission-remote call or an unusable reply raises.
@@ -588,15 +586,15 @@ class Checker(ABC):
     def __init__(self, iso_dir: Path, known_torrents: frozenset[str],
                  failures: FailureTracker,
                  display: 'StatusDisplay | None' = None, *,
-                 errored_torrents: tuple[ErroredTorrent, ...] | None = ()) -> None:
+                 torrent_states: tuple[TorrentState, ...] | None = ()) -> None:
         self.iso_dir = iso_dir
         # All checker threads receive the same immutable snapshot, queried
         # before the executor starts. Membership stays O(1) even for Debian's
         # hundreds of checks, without another daemon call per artifact.
         self._known_torrents = known_torrents
-        # The same snapshot's error rows (TransmissionInventory.errored);
+        # The same snapshot's error rows (TransmissionInventory.states);
         # only TrackerChecker reads them.
-        self._errored_torrents = errored_torrents
+        self._torrent_states = torrent_states
         self.updates: set[str] = set()
         self._page: str = ''
         self._failures = failures
@@ -2510,8 +2508,13 @@ class TrackerChecker(Checker):
     showing one is left to Transmission's own retries, because an
     overloaded tracker should be asked less often, not more), nor a local
     error, which stops the torrent announcing. A clean announce ends the
-    streak -- no error, or only a tracker warning, which arrives with a
-    successful answer -- and so does removing the torrent.
+    streak, even with a tracker warning, which arrives with a successful
+    answer, and so does removing the torrent. Showing no error is not
+    enough: Transmission also drops the error whenever it starts a
+    torrent, so after a restart a refused one looks clean until its
+    tracker answers. A torrent with a streak but no error is therefore
+    looked up, and unless its latest announce succeeded, it is announced
+    again and judged like the ones that show a refusal.
 
     A tracker that doesn't answer never sets the error, so neither the
     web UI nor the checks above show it. In 2026-12 Debian's tracker left
@@ -2554,6 +2557,7 @@ class TrackerChecker(Checker):
     _SILENT_PREFIX = 'Silent-tracker:'
 
     # tr_stat_errtype values (see _TORRENT_ERROR_CODES).
+    _NO_ERROR = 0
     _TRACKER_WARNING = 1
     _TRACKER_ERROR = 2
 
@@ -2615,6 +2619,11 @@ class TrackerChecker(Checker):
         return (announce.timed_out or announce.result == cls._NO_CONNECTION
                 or cls._is_transient(announce.result))
 
+    @staticmethod
+    def _unusable(torrents: str) -> ValueError:
+        return ValueError('Transmission RPC response has no usable tracker details '
+                          f'for torrent {torrents}')
+
     def _announces(self, torrents: str) -> list[list[Announce]]:
         """Return each torrent's latest announce to each of its trackers.
         Takes what --torrent does: an ID, or "all". The reply has no names
@@ -2623,8 +2632,7 @@ class TrackerChecker(Checker):
         # can leave half a character at the end.
         rows = _rpc_torrents(_transmission_remote(
             '--json', '--torrent', torrents, '--info-trackers', errors='replace'))
-        unusable = ValueError(
-            f'Transmission RPC response has no usable tracker details for torrent {torrents}')
+        unusable = self._unusable(torrents)
         announces = []
         for row in rows:
             if not isinstance(row, dict):
@@ -2644,17 +2652,32 @@ class TrackerChecker(Checker):
                 announces[-1].append(Announce(*values))
         return announces
 
-    def _latest_announce(self, torrent: ErroredTorrent) -> Announce:
-        """Return the torrent's latest announce."""
+    def _torrent_announces(self, torrent: TorrentState) -> list[Announce]:
+        """Return one torrent's latest announce to each of its trackers."""
         announces = self._announces(str(torrent.id))
-        if len(announces) != 1 or not announces[0]:
-            raise ValueError('Transmission RPC response has no usable tracker details '
-                             f'for torrent {torrent.id}')
+        if len(announces) != 1:
+            raise self._unusable(str(torrent.id))
+        return announces[0]
+
+    def _latest_announce(self, torrent: TorrentState) -> Announce:
+        """Return the torrent's latest announce."""
+        announces = self._torrent_announces(torrent)
+        if not announces:
+            raise self._unusable(str(torrent.id))
         # A torrent showing a tracker error normally has a single tracker,
         # but its list can be edited while the error is showing.
-        return max(announces[0])
+        return max(announces)
 
-    def _ask_again(self, torrents: list[ErroredTorrent]) -> tuple[dict[str, str], set[str]]:
+    def _is_clean(self, torrent: TorrentState) -> bool:
+        """True if a torrent that shows no error has none because its
+        tracker accepted it, not because Transmission has started it since
+        (error().clear() in libtransmission/torrent.cc, 4.1.5). One with
+        several trackers, or none left, counts as clean too: Transmission
+        doesn't report refusals for those."""
+        announces = self._torrent_announces(torrent)
+        return len(announces) != 1 or announces[0].succeeded
+
+    def _ask_again(self, torrents: list[TorrentState]) -> tuple[dict[str, str], set[str]]:
         """Have Transmission announce the torrents again, and wait for the
         answers. Returns the reason for each refusal, by torrent name, and
         the names of the torrents that got no answer.
@@ -2725,18 +2748,24 @@ class TrackerChecker(Checker):
                            f'{runs} consecutive runs)')
 
     def check(self) -> None:
-        if self._errored_torrents is None:
+        if self._torrent_states is None:
             # Unknown is not clean: leave every streak as it stands.
             self.alert('MALFORMED:Transmission-errors')
             return
 
-        showing_refusal: list[ErroredTorrent] = []
+        showing_refusal: list[TorrentState] = []
+        showing_no_error: list[TorrentState] = []
         inconclusive: set[str] = set()
-        for torrent in self._errored_torrents:
+        for torrent in self._torrent_states:
             if torrent.name in TRACKER_EXCLUSIONS:
                 # In neither set, so the loop below drops its streak.
                 continue
-            if (torrent.code == self._TRACKER_ERROR
+            if torrent.code == self._NO_ERROR:
+                # Nearly every torrent, so only look up the few that have
+                # a streak to end.
+                if self._failures.count(self._COUNTER_PREFIX + torrent.name):
+                    showing_no_error.append(torrent)
+            elif (torrent.code == self._TRACKER_ERROR
                     and not self._is_transient(torrent.message)):
                 showing_refusal.append(torrent)
             elif torrent.code != self._TRACKER_WARNING:
@@ -2745,15 +2774,17 @@ class TrackerChecker(Checker):
                 inconclusive.add(torrent.name)
 
         refused: dict[str, str] = {}
-        if showing_refusal:
-            try:
-                refused, unanswered = self._ask_again(showing_refusal)
-            except _TRANSMISSION_ERRORS as e:
-                # Unknown is neither clean nor a refusal: leave every
-                # streak as it stands.
-                self.alert(_transmission_alert(e))
-                return
-            inconclusive |= unanswered
+        try:
+            to_ask = showing_refusal + [
+                torrent for torrent in showing_no_error if not self._is_clean(torrent)]
+            if to_ask:
+                refused, unanswered = self._ask_again(to_ask)
+                inconclusive |= unanswered
+        except _TRANSMISSION_ERRORS as e:
+            # Unknown is neither clean nor a refusal: leave every
+            # streak as it stands.
+            self.alert(_transmission_alert(e))
+            return
 
         # End the streaks of torrents that announced cleanly or are gone.
         for counter in self._failures.names(self._COUNTER_PREFIX):
@@ -3013,7 +3044,7 @@ def _run(args: argparse.Namespace) -> int:
         failures = FailureTracker(FAIL_FILE, FAIL_THRESHOLD)
         instances = [
             cls(ISO_DIR, inventory.names, failures, display,
-                errored_torrents=inventory.errored)
+                torrent_states=inventory.states)
             for cls in checkers
         ]
         with ThreadPoolExecutor(max_workers=len(instances)) as pool:

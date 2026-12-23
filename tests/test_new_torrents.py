@@ -54,7 +54,7 @@ _PAD = ' ' * 300
 
 
 def make_checker(cls, iso_dir, known_torrents=(), failures=None, display=None,
-                 errored_torrents=()):
+                 torrent_states=()):
     """Construct a checker with a real FailureTracker backed by a temp file."""
     if failures is None:
         fd = tempfile.NamedTemporaryFile(suffix='.json', delete=False)
@@ -71,7 +71,7 @@ def make_checker(cls, iso_dir, known_torrents=(), failures=None, display=None,
     if isinstance(known_torrents, str):
         known_torrents = known_torrents.split()
     checker = cls(iso_dir, frozenset(known_torrents), failures, display,
-                  errored_torrents=errored_torrents)
+                  torrent_states=torrent_states)
     # Both support caches default to the host's ~/.config/new-torrents/.
     # Redirect them here so a test that forgets can never read or
     # overwrite real state (Ubuntu's mtime also drives its DOWN alerts).
@@ -224,11 +224,12 @@ class TestTransmissionInventory(unittest.TestCase):
                     json.dumps(self.reply(rows, modern)))
                 self.assertEqual(inventory.names, frozenset(
                     {'refused.iso', 'missing files.iso', 'clean.iso', 'warned.iso'}))
-                # Clean rows stay out; the rest keep their exact text, sorted.
-                self.assertEqual(inventory.errored, (
-                    nt.ErroredTorrent('missing files.iso', 3, 'No data found!', 42),
-                    nt.ErroredTorrent('refused.iso', 2, refusal, 41),
-                    nt.ErroredTorrent('warned.iso', 1, 'announce slower', 44),
+                # One for every torrent, with its exact text, sorted.
+                self.assertEqual(inventory.states, (
+                    nt.TorrentState('clean.iso', 0, '', 43),
+                    nt.TorrentState('missing files.iso', 3, 'No data found!', 42),
+                    nt.TorrentState('refused.iso', 2, refusal, 41),
+                    nt.TorrentState('warned.iso', 1, 'announce slower', 44),
                 ))
 
     def test_unreadable_error_state_keeps_names_but_is_never_clean(self):
@@ -256,25 +257,23 @@ class TestTransmissionInventory(unittest.TestCase):
                 inventory = nt._parse_transmission_inventory(json.dumps(
                     self.reply([self.row('ok.iso', 2, 'refused'), {'id': 8, **bad}])))
                 self.assertEqual(inventory.names, frozenset({'ok.iso', 'x.iso'}))
-                self.assertIsNone(inventory.errored)
+                self.assertIsNone(inventory.states)
 
-    def test_errored_torrent_without_a_usable_id_is_never_clean(self):
-        """TrackerChecker has a refused torrent announced again by its ID.
-        Without one it can't tell a lasting refusal from an old one, so the
-        state is unknown rather than clean. A clean torrent is left alone,
-        so its ID doesn't matter."""
+    def test_torrent_without_a_usable_id_is_never_clean(self):
+        """TrackerChecker looks a torrent up and has it announced again by
+        its ID. Without one it can't tell a lasting refusal from an old one,
+        or a clean torrent from one that was only just started, so the state
+        is unknown rather than clean."""
         for bad_id in (None, 0, -1, True, 7.0, '7', [7], 'missing'):
-            with self.subTest(id=bad_id):
-                row = self.row('x.iso', 2, 'refused', torrent_id=bad_id)
-                clean = self.row('x.iso', torrent_id=bad_id)
-                if bad_id == 'missing':
-                    del row['id'], clean['id']
-                inventory = nt._parse_transmission_inventory(json.dumps(
-                    self.reply([self.row('ok.iso', 2, 'refused'), row])))
-                self.assertEqual(inventory.names, frozenset({'ok.iso', 'x.iso'}))
-                self.assertIsNone(inventory.errored)
-                self.assertEqual(nt._parse_transmission_inventory(json.dumps(
-                    self.reply([clean]))).errored, ())
+            for error in ((2, 'refused'), (0, '')):
+                with self.subTest(id=bad_id, error=error):
+                    row = self.row('x.iso', *error, torrent_id=bad_id)
+                    if bad_id == 'missing':
+                        del row['id']
+                    inventory = nt._parse_transmission_inventory(json.dumps(
+                        self.reply([self.row('ok.iso', 2, 'refused'), row])))
+                    self.assertEqual(inventory.names, frozenset({'ok.iso', 'x.iso'}))
+                    self.assertIsNone(inventory.states)
 
     def test_invalid_json_and_rpc_envelopes_are_rejected(self):
         replies = [
@@ -310,8 +309,8 @@ class TestTransmissionInventory(unittest.TestCase):
         reply = json.dumps(self.reply([self.row('arch.iso')]))
         with patch('subprocess.run', return_value=subprocess.CompletedProcess(
                 [], 0, stdout=reply, stderr='')) as run:
-            self.assertEqual(nt._load_transmission_inventory(),
-                             nt.TransmissionInventory(frozenset({'arch.iso'}), ()))
+            self.assertEqual(nt._load_transmission_inventory(), nt.TransmissionInventory(
+                frozenset({'arch.iso'}), (nt.TorrentState('arch.iso', 0, '', 7),)))
         run.assert_called_once_with(
             [nt.TRANSMISSION_REMOTE, '--json', '--list'],
             capture_output=True, text=True, encoding='utf-8', errors='strict',
@@ -3925,9 +3924,11 @@ class FakeTransmission:
     def hold(self, torrent_id, old, new, age=3600, paused=False):
         """Hold a torrent whose latest announce, age seconds ago, got old,
         and whose next one gets new. Both are (result, succeeded, timed
-        out) with the last two optional."""
+        out) with the last two optional. An age of None means that none has
+        finished since Transmission started."""
+        latest = (0, '') if age is None else (self.now - age, *old)
         self.torrents[torrent_id] = {
-            'latest': (self.now - age, *old), 'new': new, 'paused': paused, 'due': None}
+            'latest': latest, 'new': new, 'paused': paused, 'due': None}
 
     def _row(self, trackers):
         """One torrent in the reply about all of them."""
@@ -4006,26 +4007,28 @@ class TestTrackerChecker(unittest.TestCase):
         entries come and go with upstream tickets, so no test uses them."""
         self.enterContext(patch.object(nt, 'TRACKER_EXCLUSIONS', frozenset(names)))
 
-    def _run(self, *errored, age=3600, paused=()):
+    def _run(self, *torrents, age=3600, latest=ACCEPTED, paused=()):
         """One hourly run: load the counters, check this snapshot's
         (name, code, message) rows, save. The tracker answers a new
         announce with the same message, unless a fourth item gives its
         (result, succeeded, timed out). IDs count up from 101. None stands
         for an unreadable error state. The torrents were announced age
-        seconds ago, and those named in paused are paused."""
+        seconds ago, or not yet since Transmission started if that is None,
+        and those named in paused are paused. A torrent that shows an error
+        got that message; one that shows none (code 0) got latest."""
         self.daemon.now += 3600
         self.daemon.calls.clear()
         failures = nt.FailureTracker(self.state, nt.FAIL_THRESHOLD)
         rows = None
-        if errored != (None,):
+        if torrents != (None,):
             rows = []
-            for torrent_id, (name, code, message, *answer) in enumerate(errored, 101):
-                rows.append(nt.ErroredTorrent(name, code, message, torrent_id))
-                self.daemon.hold(torrent_id, (message,), *(answer or [(message,)]),
-                                 age=age, paused=name in paused)
+            for torrent_id, (name, code, message, *answer) in enumerate(torrents, 101):
+                rows.append(nt.TorrentState(name, code, message, torrent_id))
+                self.daemon.hold(torrent_id, (message,) if code else latest,
+                                 *(answer or [(message,)]), age=age, paused=name in paused)
             rows = tuple(sorted(rows))
         c = make_checker(nt.TrackerChecker, self.tmp, failures=failures,
-                         errored_torrents=rows)
+                         torrent_states=rows)
         c.check()
         failures.save()
         return c.updates
@@ -4070,9 +4073,10 @@ class TestTrackerChecker(unittest.TestCase):
         self.assertEqual(self._run((self.NAME, 2, self.REFUSAL)), {self._alert(3)})
 
     def test_clean_announce_or_warning_ends_the_streak(self):
-        """No error, or only a warning (which comes with a successful
-        announce), means the tracker accepted the torrent."""
-        for clean in ((), ((self.NAME, 1, 'announce interval too short'),)):
+        """No error after a successful announce, or a warning (which comes
+        with one), means the tracker accepted the torrent."""
+        for clean in ((), ((self.NAME, 0, ''),),
+                      ((self.NAME, 1, 'announce interval too short'),)):
             with self.subTest(clean=clean):
                 self.state.unlink(missing_ok=True)
                 self._run((self.NAME, 2, self.REFUSAL))
@@ -4081,6 +4085,62 @@ class TestTrackerChecker(unittest.TestCase):
                 self.assertEqual(self._count(), 0)
                 self._run((self.NAME, 2, self.REFUSAL))
                 self.assertEqual(self._run((self.NAME, 2, self.REFUSAL)), set())
+
+    def test_a_started_torrent_is_asked_about_again_before_its_streak_ends(self):
+        """Transmission drops a torrent's error whenever it starts it, so
+        after a restart, or a pause, a refused one looks clean. That is no
+        reason to end its streak, or to skip the alert it has been raising."""
+        refused = (self.REFUSAL,)
+        outcomes = [(refused, {self._alert(15)}, 15), (self.ACCEPTED, set(), 0)]
+        outcomes += [(answer, set(), 14) for answer in self.NO_ANSWER]
+        for modern in (True, False):
+            # Not announced since the restart, or announced before the pause.
+            for age, latest in ((None, None), (3600, refused), (3600, self.NO_ANSWER[2])):
+                for answer, alerts, count in outcomes:
+                    with self.subTest(modern=modern, latest=latest, answer=answer):
+                        self.daemon.modern = modern
+                        self.state.write_text(json.dumps({f'Tracker:{self.NAME}': 14}))
+                        self.assertEqual(self._run(
+                            (self.NAME, 0, '', answer), age=age, latest=latest), alerts)
+                        self.assertEqual(self._count(), count)
+
+    def test_torrent_without_an_error_is_only_asked_about_if_it_is_unclear(self):
+        """Nearly every torrent shows no error. Only one with a streak is
+        looked up, and only one whose latest announce didn't succeed is
+        announced again, together with those that show a refusal."""
+        self.state.write_text(json.dumps({'Tracker:accepted.iso': 5, 'Tracker:started.iso': 5}))
+        accepted, other = ('accepted.iso', 0, ''), ('other.iso', 0, '')
+        # The tracker would refuse this one now, but there's no need to ask.
+        self.assertEqual(self._run((*accepted, (self.REFUSAL,)), other), set())
+        self.assertEqual(self.daemon.calls, [
+            ['--json', '--torrent', '101', '--info-trackers'], ALL_TRACKERS])
+        self.assertEqual(json.loads(self.state.read_text()), {})
+
+        self.state.write_text(json.dumps({'Tracker:started.iso': 5}))
+        self.assertEqual(
+            self._run(other, (self.NAME, 2, self.REFUSAL), ('started.iso', 0, '', (self.REFUSAL,)),
+                      age=None),
+            {self._alert(6, name='started.iso')})
+        self.assertEqual(self.daemon.calls[:2], [
+            ['--json', '--torrent', '103', '--info-trackers'],
+            ['--torrent', '102,103', '--reannounce']])
+        self.assertEqual(self._count(), 1)
+
+    def test_streak_ends_once_transmission_no_longer_reports_refusals(self):
+        """It doesn't for a torrent with several trackers, and there are
+        none if the last one was removed. Asking about such a torrent on
+        every run could go on for ever."""
+        refused = tracker_rows(tracker_reply(self.daemon.now, self.REFUSAL))[0]['tracker_stats']
+        for trackers in ([], refused * 2):
+            with self.subTest(trackers=len(trackers)):
+                self.state.write_text(json.dumps({f'Tracker:{self.NAME}': 5}))
+                self.daemon.run.side_effect = lambda command, **options: (
+                    self.daemon.calls.append(command[1:]) or subprocess.CompletedProcess(
+                        command, 0, stderr='', stdout=json.dumps({'jsonrpc': '2.0', 'result': {
+                            'torrents': [{'tracker_stats': trackers}]}})))
+                self.assertEqual(self._run((self.NAME, 0, '')), set())
+                self.assertEqual(self._count(), 0)
+                self.assertFalse(any('--reannounce' in call for call in self.daemon.calls))
 
     def test_removed_torrent_streak_is_dropped_and_distro_counters_are_kept(self):
         self.state.write_text(json.dumps({
@@ -4380,22 +4440,27 @@ class TestTrackerChecker(unittest.TestCase):
             for value in invalid:
                 unusable[f'{field}={value!r}'] = reply({**good, field: value})
         lookups |= {label: (0, stdout, '') for label, stdout in unusable.items()}
-        outcomes = {f'announce: {label}': [failure] for label, failure in failures.items()}
-        outcomes |= {f'lookup: {label}': [(0, '', ''), failure]
+        refused = ((self.NAME, 2, self.REFUSAL), ('other.iso', 2, self.REFUSAL))
+        # These are looked up before anything is announced.
+        started = ((self.NAME, 0, ''), ('other.iso', 0, ''))
+        outcomes = {('announce', label): (refused, [failure])
+                    for label, failure in failures.items()}
+        outcomes |= {('lookup', label): (refused, [(0, '', ''), failure])
                      for label, failure in lookups.items()}
+        outcomes |= {('first lookup', label): (started, [failure])
+                     for label, failure in lookups.items() if label != 'no trackers'}
         before = {f'Tracker:{self.NAME}': 2, 'Tracker:other.iso': 7, 'Tracker:gone.iso': 4}
-        for label, steps in outcomes.items():
-            with self.subTest(label):
+        for (call, label), (torrents, steps) in outcomes.items():
+            with self.subTest(label, call=call):
                 self.state.write_text(json.dumps(before))
                 self.daemon.run.reset_mock()
                 self.daemon.run.side_effect = [
                     step if isinstance(step, Exception) else
                     subprocess.CompletedProcess([], *step) for step in steps]
-                (alert,) = self._run((self.NAME, 2, self.REFUSAL),
-                                     ('other.iso', 2, self.REFUSAL))
+                (alert,) = self._run(*torrents)
                 self.assertTrue(alert.startswith('ERROR:transmission: '), alert)
                 self.assertEqual(len(alert.splitlines()), 1)
-                if label.removeprefix('lookup: ') in unusable:
+                if label in unusable:
                     self.assertIn('no usable tracker details for torrent 101', alert)
                 self.assertEqual(self.daemon.run.call_count, len(steps))
                 self.assertEqual(json.loads(self.state.read_text()), before)
@@ -4425,7 +4490,7 @@ class TestSilentTrackers(unittest.TestCase):
         self.daemon.everything = [
             announce if isinstance(announce, list) else [announce] for announce in announces]
         failures = nt.FailureTracker(self.state, nt.FAIL_THRESHOLD)
-        c = make_checker(nt.TrackerChecker, self.tmp, failures=failures, errored_torrents=errored)
+        c = make_checker(nt.TrackerChecker, self.tmp, failures=failures, torrent_states=errored)
         c.check()
         failures.save()
         return c.updates
@@ -4554,7 +4619,7 @@ class TestSilentTrackers(unittest.TestCase):
         self.daemon.hold(5, ('torrent not found',), ('torrent not found',))
         self.assertEqual(
             self._run(self.REFUSED, self.TIMED_OUT, self.TIMED_OUT,
-                      errored=(nt.ErroredTorrent(name, 2, 'torrent not found', 5),)),
+                      errored=(nt.TorrentState(name, 2, 'torrent not found', 5),)),
             {f'TRACKER:{name}: torrent not found (8 consecutive runs)',
              f'DOWN:{self.HOST}: Tracker did not respond (2 of 3 torrents, 31 consecutive runs)'})
         self.assertEqual(self.daemon.calls[-1], ALL_TRACKERS)
@@ -4568,7 +4633,7 @@ class TestSilentTrackers(unittest.TestCase):
             return json.dumps({'jsonrpc': '2.0', 'id': 12, 'result': {'torrents': list(rows)}})
 
         self.daemon.hold(5, ('torrent not found',), ('torrent not found',))
-        errored = (nt.ErroredTorrent('a.iso', 2, 'torrent not found', 5),)
+        errored = (nt.TorrentState('a.iso', 2, 'torrent not found', 5),)
         for label, outcome in {
             'hung daemon': subprocess.TimeoutExpired('transmission-remote',
                                                      nt.TRANSMISSION_TIMEOUT),
@@ -4818,7 +4883,7 @@ class TestMain(unittest.TestCase):
         snapshots = []
 
         def check(c):
-            snapshots.append((c._known_torrents, c._errored_torrents))
+            snapshots.append((c._known_torrents, c._torrent_states))
             c.check_iso(names[0])
             c.check_dir(names[1])
             c.check_iso(names[2])
@@ -4833,11 +4898,45 @@ class TestMain(unittest.TestCase):
                 p.stop()
         self.query.assert_called_once()
         self.assertEqual(len(snapshots), len(nt.CHECKERS))
-        self.assertEqual(snapshots[0], (
-            frozenset(names), (nt.ErroredTorrent(names[1], 2, refusal, 6),)))
-        self.assertTrue(all(known is snapshots[0][0] and errored is snapshots[0][1]
-                            for known, errored in snapshots))
+        self.assertEqual(snapshots[0], (frozenset(names), (
+            nt.TorrentState(names[1], 2, refusal, 6), nt.TorrentState(names[0], 0, '', 5),
+            nt.TorrentState(names[2], 0, '', 7))))
+        self.assertTrue(all(known is snapshots[0][0] and states is snapshots[0][1]
+                            for known, states in snapshots))
         self.assertFalse((self.iso_dir / 'status.txt').exists())
+
+    def test_refusal_keeps_alerting_through_a_transmission_restart(self):
+        """End to end: the restart takes the error out of the list, but the
+        alert that has been raised for days goes on, without a run that
+        looks like a recovery. It ends when the tracker accepts the
+        torrent, or pauses while there's no answer."""
+        self.iso_dir.mkdir()
+        name, refusal = 'debian-13.8.0-amd64-netinst.iso', 'torrent not found'
+        refused, silent = (refusal,), ('Tracker did not respond', False, True)
+        accepted = ('Success', True, False)
+        daemon = FakeTransmission(self)
+
+        def transmission_remote(command, **options):
+            if '--list' not in command:
+                return daemon.transmission_remote(command, **options)
+            daemon.hold(31, refused, answer, age=None if restarted else 3600)
+            return subprocess.CompletedProcess(command, 0, stderr='', stdout=json.dumps(
+                {'jsonrpc': '2.0', 'result': {'torrents': [
+                    {'id': 31, 'name': name, 'error': 0 if restarted else 2,
+                     'error_string': '' if restarted else refusal}]}}))
+
+        daemon.run.side_effect = transmission_remote
+        (self.tmp / 'failures.json').write_text(json.dumps({f'Tracker:{name}': 70}))
+        outputs = []
+        for restarted, answer in ((False, refused), (True, refused), (True, silent),
+                                  (False, refused), (True, accepted)):
+            out = io.StringIO()
+            with patch('sys.stdout', out):
+                outputs.append((self._run_main(argv=['tracker']), out.getvalue()))
+        alerts = [(1, f'TRACKER:{name}: {refusal} ({runs} consecutive runs)\n')
+                  for runs in (71, 72, 73)]
+        self.assertEqual(outputs, [*alerts[:2], (0, ''), alerts[2], (0, '')])
+        self.assertEqual(json.loads((self.tmp / 'failures.json').read_text()), {})
 
     def test_tracker_refusal_alerts_through_main_on_the_third_refusal(self):
         """End to end, in the legacy envelope's spelling: refusals are
