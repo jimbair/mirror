@@ -66,7 +66,7 @@ cover a whole release instead of repeating for each file.
 | `DOWN:<host:port>` | A tracker left most of its torrents without an answer, or with a temporary error such as HTTP 503, on 24 runs in a row; what most of those got and the counts follow. |
 | `DOWN:Ubuntu-EOL (ubuntu.com)` | Ubuntu's support schedule couldn't be fetched (a stale copy from ubuntu.com's cache counts as a failure), and the cached schedule is missing, at least 72 hours old, or future-dated. Can fire on the first failure. |
 | `TRACKER:<torrent>` | The torrent's tracker refused it on three runs in a row, for example as not authorized; the reason and count follow. Runs that got no answer never count, nor do temporary errors such as HTTP 503. |
-| `UNSAFE:<name>` | An upstream name would resolve outside the download directory. |
+| `UNSAFE:<name>` | An upstream name would lead outside the download directory. |
 | `EXCEPTION:<checker>` | A checker crashed; details follow. |
 | `ERROR:...` | A local prerequisite or state operation failed. If the torrent list can't be read, `ERROR:transmission: ...` ends the run before any checks. The tracker check also raises it, without ending the run, if Transmission can't announce a refused torrent again or say how that went. |
 | A bare hostname | That source returned an empty or unexpectedly short page. |

@@ -833,12 +833,46 @@ class TestCheckerBase(unittest.TestCase):
         c.check_dir('../../../../etc')
         self.assertEqual(c.updates, {'UNSAFE:../../../../etc'})
 
+    def test_traversal_that_ends_up_back_inside_is_still_unsafe(self):
+        """'..' is no part of a legitimate name, wherever it leads."""
+        c = self._checker()
+        for name in ('Fedora/../arch.iso', 'arch.iso/..', '..'):
+            c.updates.clear()
+            c.check_iso(name)
+            c.check_dir(name)
+            self.assertEqual(c.updates, {f'UNSAFE:{name}'})
+
     def test_check_iso_normal_names_unaffected_by_safety_check(self):
         """The safety check must not false-positive on any legitimate,
         ordinary filename."""
         c = self._checker()
-        c.check_iso('archlinux-2025.06.01-x86_64.iso')
-        self.assertEqual(c.updates, {'NEW:archlinux-2025.06.01-x86_64.iso'})
+        for name in ('archlinux-2025.06.01-x86_64.iso', 'odd..name.iso', '...iso'):
+            c.updates.clear()
+            c.check_iso(name)
+            self.assertEqual(c.updates, {f'NEW:{name}'})
+
+    def test_local_symlinks_are_not_blamed_on_upstream(self):
+        """UNSAFE is about a name from an upstream page. A link in the
+        download directory is the maintainer's, whether it leads to another
+        disk, nowhere, or to itself (a RuntimeError on Python 3.11 and 3.12
+        when it was resolved, which ended the checker)."""
+        elsewhere = self.tmp / 'another disk'
+        (elsewhere / 'directory').mkdir(parents=True)
+        (elsewhere / 'moved.iso').write_bytes(b'x')
+        iso_dir = self.tmp / 'Downloads'
+        iso_dir.mkdir()
+        c = make_checker(nt.AlmaChecker, iso_dir, failures=self.ftrack)
+        for name, target, check, alert in (
+                ('moved.iso', elsewhere / 'moved.iso', c.check_iso, 'ORPHAN'),
+                ('directory', elsewhere / 'directory', c.check_dir, 'ORPHAN'),
+                ('dangling.iso', elsewhere / 'gone.iso', c.check_iso, 'NEW'),
+                ('loop.iso', 'loop.iso', c.check_iso, 'NEW'),
+                ('loop', 'loop', c.check_dir, 'NEW')):
+            with self.subTest(name=name):
+                (iso_dir / name).symlink_to(target)
+                c.updates.clear()
+                check(name)
+                self.assertEqual(c.updates, {f'{alert}:{name}'})
 
     def test_upstream_text_cannot_forge_alerts_or_reach_the_terminal(self):
         """Alerts are one per line, and all of them go through alert():

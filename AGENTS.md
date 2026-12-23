@@ -303,9 +303,10 @@ they live:
   `-420`). Preserve spaces and HTML characters from JSON without stripping,
   whitespace splitting, or HTML entity conversion.
 - **Scraped names are untrusted input**: `_safe_path()` blocks `..`/absolute
-  traversal (alerting `UNSAFE:`); `stat()` must tolerate dangling symlinks;
-  zero-byte ISOs count as missing. `Checker.alert()` escapes every alert with
-  `_printable()`, so upstream text can't forge a line.
+  traversal (alerting `UNSAFE:`) and judges only the name, because symlinks in
+  the download directory are the maintainer's; `stat()` must tolerate dangling
+  and looping ones; zero-byte ISOs count as missing. `Checker.alert()` escapes
+  every alert with `_printable()`, so upstream text can't forge a line.
 - **Numeric vs lexical ordering**: versions and release dates are compared
   as numbers/tuples, never strings (a CachyOS regression was exactly this).
 - **Date-dependent logic**: EOL verdicts re-derive from cached dates as the

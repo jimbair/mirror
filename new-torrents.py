@@ -830,7 +830,7 @@ class Checker(ABC):
         return name in self._known_torrents
 
     def _safe_path(self, name: str) -> Path | None:
-        """Resolve name against iso_dir, or None if the result would
+        """The path of name in iso_dir, or None if name itself would
         escape iso_dir entirely. name is never opened or read -- only
         checked for existence/size/is_dir -- but a compromised or simply
         misbehaving upstream page could still use a crafted name to probe
@@ -842,12 +842,17 @@ class Checker(ABC):
         is a currently expected shape for any of these checkers' scraped
         names, so treat either as suspicious rather than silently
         resolving somewhere unintended.
+
+        Only the name is judged, so don't resolve() the path. A symlink in
+        iso_dir is the maintainer's own, such as one to an ISO moved to
+        another disk. Following it blamed upstream (UNSAFE) for a local
+        link, and one that points to itself raised RuntimeError on Python
+        3.11 and 3.12. _has_content() and is_dir() cope with both.
         """
-        path = (self.iso_dir / name).resolve()
-        iso_dir_resolved = self.iso_dir.resolve()
-        if not path.is_relative_to(iso_dir_resolved):
+        path = Path(name)
+        if path.is_absolute() or '..' in path.parts:
             return None
-        return path
+        return self.iso_dir / path
 
     def check_iso(self, iso: str, new_alert: str = '') -> None:
         """Check a flat ISO file against transmission status and local disk."""
