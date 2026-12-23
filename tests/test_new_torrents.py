@@ -840,6 +840,36 @@ class TestCheckerBase(unittest.TestCase):
         c.check_iso('archlinux-2025.06.01-x86_64.iso')
         self.assertEqual(c.updates, {'NEW:archlinux-2025.06.01-x86_64.iso'})
 
+    def test_upstream_text_cannot_forge_alerts_or_reach_the_terminal(self):
+        """Alerts are one per line, and all of them go through alert():
+        names from a page, a server's own HTTP reason, and what a crash
+        says about either."""
+        display = MagicMock()
+        c = make_checker(nt.AlmaChecker, self.tmp, failures=self.ftrack, display=display)
+        self._prime_failures('svc', 2)
+        err = urllib.error.HTTPError('https://example.com/x', 503, 'Down\x1b[2J', {},
+                                     io.BytesIO(b''))
+        self.addCleanup(err.close)
+
+        def check():
+            c.check_dir('Fedora-A\nDROPPED:Fedora-43')
+            c.check_iso('\x1b[31mred \udce9.iso')
+            with patch('urllib.request.urlopen', side_effect=err):
+                c.fetch('https://example.com/x', 'svc')
+            raise ValueError('x\nNEW:forged\x1b[2J')
+
+        c.check = check
+        self.assertEqual(c.run(), {
+            'NEW:Fedora-A\\nDROPPED:Fedora-43',
+            'NEW:\\x1b[31mred \\udce9.iso',
+            'DOWN:example.com: HTTP 503 Down\\x1b[2J (3 consecutive failures)',
+            'EXCEPTION:AlmaChecker: ValueError: x NEW:forged\\x1b[2J',
+        })
+        shown = [call.args[1] for call in display.update.call_args_list]
+        self.assertTrue(any('Fedora-A' in text for text in shown))
+        for text in (*c.updates, *shown):
+            self.assertTrue(text.isprintable(), text)
+
     def test_fetch_failure_increments_counter(self):
         c = self._checker()
         with patch('urllib.request.urlopen',
@@ -1344,10 +1374,17 @@ class TestCheckerRunExceptionSafety(unittest.TestCase):
         c = make_checker(nt.AlmaChecker, self.tmp, failures=self.ftrack)
         c.check = MagicMock(side_effect=KeyError('name'))
         updates = c.run()  # must not raise
-        self.assertTrue(
-            any(u.startswith('EXCEPTION:AlmaChecker') for u in updates),
-            f'Expected an EXCEPTION: alert, got: {updates}',
-        )
+        self.assertEqual(updates, {"EXCEPTION:AlmaChecker: KeyError: 'name'"})
+
+    def test_exception_alert_says_what_went_wrong(self):
+        """The alert is all that is left of a crash, and the message alone
+        can be empty."""
+        for error, expected in ((AssertionError(), 'AssertionError'),
+                                (ValueError('first\n  second'), 'ValueError: first second')):
+            with self.subTest(error=error):
+                c = make_checker(nt.AlmaChecker, self.tmp, failures=self.ftrack)
+                c.check = MagicMock(side_effect=error)
+                self.assertEqual(c.run(), {f'EXCEPTION:AlmaChecker: {expected}'})
 
     def test_exception_marks_display_errored_not_finished(self):
         display = MagicMock()

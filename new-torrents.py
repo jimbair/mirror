@@ -163,10 +163,11 @@ _TORRENT_ERROR_CODES = frozenset({0, 1, 2, 3})
 def _printable(text: str) -> str:
     """Backslash-escape every non-printable character (line breaks, tabs,
     ESC and the like). Alerts are one per line, and some of their text
-    comes from remote trackers that could otherwise split a line or send
-    escape sequences to the terminal. Bytes that surrogateescape kept are
-    escaped too, because print() can't encode them. Spaces and printable
-    Unicode stay as they are, so a torrent name remains recognizable."""
+    comes from upstream pages and remote trackers that could otherwise
+    split a line or send escape sequences to the terminal. Bytes that
+    surrogateescape kept are escaped too, because print() can't encode
+    them. Spaces and printable Unicode stay as they are, so a torrent
+    name remains recognizable, and escaping twice changes nothing."""
     return ''.join(ch if ch.isprintable() else ch.encode('unicode_escape').decode('ascii')
                    for ch in text)
 
@@ -612,11 +613,15 @@ class Checker(ABC):
 
     def _debug(self, msg: str) -> None:
         if self._display:
-            self._display.update(self._name, msg)
+            self._display.update(self._name, _printable(msg))
 
     # Public interface called by subclasses
 
     def alert(self, name: str) -> None:
+        # Names scraped from a page, a server's HTTP reason and a tracker's
+        # answer all end up here. Escape them once for every checker, so
+        # that none can forge a second alert or reach the terminal raw.
+        name = _printable(name)
         self._debug(f'alert {name}')
         self.updates.add(name)
 
@@ -909,7 +914,9 @@ class Checker(ABC):
         try:
             self.check()
         except Exception as e:
-            self.alert(f'EXCEPTION:{self._name}: {e}')
+            # The alert is the only record of the crash, and str(e) alone
+            # can be as little as a key or nothing at all.
+            self.alert(f'EXCEPTION:{self._name}: {self._describe_fetch_error(e)}')
             if self._display:
                 self._display.error(self._name)
             return self.updates
@@ -2755,7 +2762,7 @@ class TrackerChecker(Checker):
             runs = self._failures.count(counter)
             if runs >= SILENT_TRACKER_THRESHOLD:
                 reason = max(sorted(set(silent)), key=silent.count)
-                self.alert(f'DOWN:{_printable(host)}: {self._one_line(reason)} '
+                self.alert(f'DOWN:{host}: {self._one_line(reason)} '
                            f'({len(silent)} of {len(finished)} torrents, '
                            f'{runs} consecutive runs)')
 
@@ -2809,7 +2816,7 @@ class TrackerChecker(Checker):
             self._failures.increment(counter)
             if self._failures.at_threshold(counter):
                 runs = self._failures.count(counter)
-                self.alert(f'TRACKER:{_printable(name)}: {self._one_line(message)} '
+                self.alert(f'TRACKER:{name}: {self._one_line(message)} '
                            f'({runs} consecutive runs)')
 
         try:
