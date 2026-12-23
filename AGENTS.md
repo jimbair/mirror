@@ -197,6 +197,13 @@ Keep them (and their comments) intact when refactoring.
   would mask a stuck run from healthchecks). Open without truncating and
   rewrite the diagnostic PID only after acquiring the lock, so a refused
   invocation preserves the holder's PID.
+- **Time limit:** a run that takes longer than `RUN_LIMIT` (30 minutes) is
+  stopped, with exit 1 and a traceback of every thread on stdout, so that a
+  stuck one can't hold the lock against all later runs. The requests' own
+  limits don't cover response headers that arrive bit by bit, or a hostile page
+  that keeps a parsing pattern busy for hours. Keep using `faulthandler` for
+  this: its timer is a thread in C, while a busy regular expression never lets
+  Python run a timer or a signal handler. The alerts found so far are lost.
 - **Self-update:** `--update` / `-u` is a standalone manual command, dispatched
   before the checker lock, prerequisites, or runtime state are touched. It asks
   GitHub's API for the latest commit on `main` and downloads only that commit's
@@ -289,8 +296,9 @@ The feature-addition recipe for `new-torrents.py`:
    are already covered.
 
 Exit-code contract to preserve in any change: 0 = clean or self-update success,
-1 = alerts, operational/update errors, or lock held, 2 = usage error. `--help`
-and `--update` exit without creating the checker lockfile.
+1 = alerts, operational/update errors, lock held, or stopped at the time limit,
+2 = usage error. `--help` and `--update` exit without creating the checker
+lockfile.
 
 ## Bug-scan primer
 

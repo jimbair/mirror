@@ -46,7 +46,7 @@ default when stderr is a terminal.
 | Exit code | Meaning |
 | --- | --- |
 | `0` | Clean run (including fetch failures and tracker refusals below the alert threshold), or a successful self-update. |
-| `1` | Alerts, an operational or update error, or another run holding the lock. |
+| `1` | Alerts, an operational or update error, another run holding the lock, or a run stopped after 30 minutes. |
 | `2` | Invalid command-line arguments. |
 
 An alert repeats every run until its condition clears. Version-level alerts
@@ -100,6 +100,10 @@ Runtime state lives in `~/.config/new-torrents/`: `lock` keeps runs from
 overlapping; `failures.json` counts consecutive fetch failures per source, and
 a tracker's refusals and missed answers per torrent; `ubuntu-eol.json` and
 `mint-supported.json` cache the support data.
+
+A run that takes more than 30 minutes is stopped, so that it can't block the
+ones after it. Instead of its alerts it prints `Timeout (0:30:00)!` and where
+each part of it was stuck. The next run starts afresh.
 
 In production the checker runs hourly from cron, and the cron wrapper turns
 its exit code into a monitoring ping. Monitoring credentials and complete

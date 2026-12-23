@@ -8,6 +8,7 @@
 import argparse
 import ast
 import errno
+import faulthandler
 import fcntl
 import gzip
 import html
@@ -66,6 +67,15 @@ TRACKER_EXCLUSIONS: frozenset[str] = frozenset({
 
 # XDG-compliant config dir; created on first run if absent
 FAIL_FILE = Path.home() / '.config' / 'new-torrents' / 'failures.json'
+
+# Seconds after which a run is stopped, whatever it is doing. Every request
+# has a limit of its own, and by those the slowest checker (Mint, with about
+# ten requests in a row) is done within ten minutes. But they don't cover a
+# server that sends its response headers a few bytes at a time, or a page
+# built to keep one of the parsing patterns busy for hours. A run stuck like
+# that would hold LOCK_FILE, so that no other could run until someone killed
+# it. The next one is due an hour after this one.
+RUN_LIMIT = 30 * 60
 
 # Prevents two overlapping invocations (e.g. a manual run colliding with
 # cron, or a prior run stuck far longer than expected) from racing on
@@ -740,7 +750,8 @@ class Checker(ABC):
         read1() performs at most one underlying read, so every received
         chunk returns control to the deadline check. An individual blocked
         operation can still take up to _FETCH_TIMEOUT seconds; this is not
-        a process-level watchdog for OS name resolution or connection setup.
+        a process-level watchdog for OS name resolution, connection setup or
+        response headers that arrive bit by bit. RUN_LIMIT is.
         """
         chunks: list[bytes] = []
         size = 0
@@ -3026,7 +3037,9 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
             '\n'
             'Alerts print to stdout, one per line; any alert makes the run\n'
             'exit non-zero so healthchecks.io fires. Each alert repeats\n'
-            'every run until the condition clears. Forms:\n'
+            'every run until the condition clears. A run that takes over\n'
+            f'{RUN_LIMIT // 60} minutes is stopped, and prints where it was stuck instead.\n'
+            'Forms:\n'
             '  NEW:<target>    upstream offers it, but no local copy exists yet\n'
             '  ORPHAN:<target> on disk, but transmission has no record of it\n'
             '  STALE:<target>  no longer offered upstream (superseded or removed)\n'
@@ -3164,6 +3177,12 @@ def main(argv: list[str] | None = None) -> int:
     this process's open file descriptor rather than the lock file's
     on-disk content, so it can't go stale across a crash, kill -9, or
     reboot the way a hand-rolled PID file could.
+
+    A run that takes longer than RUN_LIMIT is stopped. What it had found
+    is lost, but the exit is still non-zero, and stdout, which the cron
+    wrapper posts, says where each thread was stuck. This has to be
+    faulthandler, whose timer is a thread in C: a regular expression that
+    takes hours never lets Python run a timer or a signal handler.
     """
     try:
         args = _parse_args(sys.argv[1:] if argv is None else argv)
@@ -3190,9 +3209,11 @@ def main(argv: list[str] | None = None) -> int:
     lock_fd.truncate()
     lock_fd.write(str(os.getpid()))
     lock_fd.flush()
+    faulthandler.dump_traceback_later(RUN_LIMIT, exit=True, file=sys.__stdout__)
     try:
         return _run(args)
     finally:
+        faulthandler.cancel_dump_traceback_later()
         lock_fd.close()
 
 

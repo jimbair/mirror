@@ -26,6 +26,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import tracemalloc
@@ -4971,6 +4972,39 @@ class TestMain(unittest.TestCase):
                 ctx.stop()
         return ret
 
+    def _start_process(self, root, check, limit=None, **options):
+        """Start main() for ArchChecker as a real process, with this source
+        for its check(self) and all of its files in root. It doesn't outlive
+        the test, which matters if the time limit is what is broken."""
+        (root / 'Downloads').mkdir(parents=True)
+        program = textwrap.dedent("""
+            import importlib.util, re, sys, time
+            from pathlib import Path
+            spec = importlib.util.spec_from_file_location('new_torrents', sys.argv[1])
+            nt = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(nt)
+            nt.ISO_DIR, nt.FAIL_FILE, nt.LOCK_FILE = (
+                Path(sys.argv[2]) / name for name in ('Downloads', 'failures.json', 'lock'))
+            nt.RUN_LIMIT = float(sys.argv[3]) or nt.RUN_LIMIT
+            nt._load_transmission_inventory = lambda: nt.TransmissionInventory(frozenset(), ())
+            def check(self):
+            @CHECK@
+            nt.ArchChecker.check = check
+            sys.exit(nt.main(['arch', '--verbose']))
+        """).replace('@CHECK@', textwrap.indent(textwrap.dedent(check).strip(), '    '))
+        options.setdefault('stderr', subprocess.DEVNULL)
+        process = subprocess.Popen(
+            [sys.executable, '-B', '-c', program, str(SCRIPT_PATH), str(root), str(limit or 0)],
+            stdout=subprocess.PIPE, text=True, **options)
+
+        def end():
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+
+        self.addCleanup(end)
+        return process
+
     def test_lock_held_by_another_open_prevents_run(self):
         """A distinct open() of the lock file already holding flock() must
         make main() return 1 without touching ISO_DIR or querying Transmission --
@@ -5259,39 +5293,67 @@ class TestMain(unittest.TestCase):
         pipe's reader is gone before the display writes its first line. The
         display isn't plain ASCII, so what replaces stderr has to take that
         in any locale, as stderr itself does."""
-        self.iso_dir.mkdir()
-        program = (
-            'import importlib.util, sys\n'
-            'from pathlib import Path\n'
-            'spec = importlib.util.spec_from_file_location("new_torrents", sys.argv[1])\n'
-            'nt = importlib.util.module_from_spec(spec)\n'
-            'spec.loader.exec_module(nt)\n'
-            'nt.ISO_DIR, nt.FAIL_FILE, nt.LOCK_FILE = map(Path, sys.argv[2:5])\n'
-            'nt._load_transmission_inventory = lambda: nt.TransmissionInventory(frozenset(), ())\n'
-            'def check(self):\n'
-            '    self._failures.increment("Arch")\n'
-            '    self.updates.update(sys.argv[5:])\n'
-            'nt.ArchChecker.check = check\n'
-            'sys.exit(nt.main(["arch", "--verbose"]))\n')
-        state = self.tmp / 'failures.json'
         ascii_locale = {**os.environ, 'LC_ALL': 'C', 'PYTHONUTF8': '0',
                         'PYTHONCOERCECLOCALE': '0'}
         for alerts in ([], ['NEW:Arch-2026.12.01', 'STALE:archlinux.iso']):
             with self.subTest(alerts=alerts):
-                state.unlink(missing_ok=True)
+                root = self.tmp / str(len(alerts))
                 reader, stderr = os.pipe()
                 os.close(reader)
                 try:
-                    process = subprocess.Popen(
-                        [sys.executable, '-B', '-c', program, str(SCRIPT_PATH), str(self.iso_dir),
-                         str(state), str(self.tmp / 'lock'), *alerts],
-                        stdout=subprocess.PIPE, stderr=stderr, text=True, env=ascii_locale)
+                    process = self._start_process(root, f"""
+                        self._failures.increment('Arch')
+                        self.updates.update({alerts})
+                    """, stderr=stderr, env=ascii_locale)
                 finally:
                     os.close(stderr)
                 output, _ = process.communicate(timeout=30)
                 self.assertEqual((process.returncode, output.splitlines()),
                                  (1 if alerts else 0, alerts))
-                self.assertEqual(json.loads(state.read_text()), {'Arch': 1})
+                self.assertEqual(json.loads((root / 'failures.json').read_text()), {'Arch': 1})
+
+    def test_a_stuck_run_is_stopped_and_says_where(self):
+        """However it is stuck: waiting, which leaves other threads alone,
+        or in a regular expression, which doesn't. Nothing but a real
+        process shows whether it ends, and frees the lock."""
+        stuck = {'waiting': 'time.sleep(600)',
+                 'matching': "re.fullmatch(r'(a+)+b', 'a' * 64)"}
+        processes = {name: self._start_process(self.tmp / name, source, limit=0.5)
+                     for name, source in stuck.items()}
+        for name, process in processes.items():
+            with self.subTest(name):
+                output, _ = process.communicate(timeout=15)
+                self.assertEqual(process.returncode, 1, output)
+                self.assertTrue(output.startswith('Timeout (0:00:00.500000)!'), output)
+                self.assertIn(' in check\n', output)
+                with open(self.tmp / name / 'lock', 'a') as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_time_limit_only_applies_while_a_run_holds_the_lock(self):
+        for outcome in (0, 1, RuntimeError('boom')):
+            with self.subTest(outcome=outcome), \
+                 patch('faulthandler.dump_traceback_later') as start, \
+                 patch('faulthandler.cancel_dump_traceback_later') as cancel:
+
+                def run(args):
+                    start.assert_called_once_with(30 * 60, exit=True, file=sys.__stdout__)
+                    cancel.assert_not_called()
+                    if isinstance(outcome, Exception):
+                        raise outcome
+                    return outcome
+
+                with patch.object(nt, '_run', side_effect=run):
+                    if isinstance(outcome, Exception):
+                        with self.assertRaises(RuntimeError):
+                            self._run_main()
+                    else:
+                        self.assertEqual(self._run_main(), outcome)
+                cancel.assert_called_once_with()
+        with open(self.tmp / 'lock', 'a') as lock, patch('sys.stdout', io.StringIO()), \
+             patch('faulthandler.dump_traceback_later') as start:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(self._run_main(), 1)
+        start.assert_not_called()
 
     def test_tracker_refusal_alerts_through_main_on_the_third_refusal(self):
         """End to end, in the legacy envelope's spelling: refusals are
