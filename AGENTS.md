@@ -154,21 +154,14 @@ Keep them (and their comments) intact when refactoring.
   a character, so decode that reply leniently. An unrecognized result counts
   as a refusal: new wording must not silence the check. If a call fails, alert
   `ERROR:transmission: ...` and leave every counter alone.
-- **Silent trackers:** a tracker that doesn't answer never sets Transmission's
-  error, so neither the web UI nor the refusal check shows it. In 2026-12
-  Debian's left 44 of 46 torrents without an answer, and only one was marked,
-  for an earlier refusal. So each run also reads every torrent's latest
-  announce, with one `--json --torrent all --info-trackers`, and counts the
-  trackers that left most of their torrents unanswered as
-  `Silent-tracker:<host:port>` in `failures.json`. Most, not all, because a
-  struggling tracker still answers now and then. After
-  `SILENT_TRACKER_THRESHOLD` (24) consecutive runs it alerts
-  `DOWN:<host:port>: ...`, once per tracker and never per torrent. No answer
-  means the same as for a refused torrent, including HTTP 5xx, 429 and 408.
-  Leave out torrents with several trackers, paused ones, and ones that haven't
-  finished an announce since the daemon started; a tracker with only the last
-  kind keeps its count. A tracker's `host:port` in `TRACKER_EXCLUSIONS`
-  silences this alert.
+- **Down trackers are not reported:** alert on what a tracker says about a
+  torrent, never on a tracker that says nothing. A refusal can be repaired or
+  reported upstream. An outage is only for the tracker's operator to fix, can
+  last for days, and would keep the healthcheck red, which hides new alerts.
+  A `DOWN:<host:port>` alert for it was added on 2026-12-22 and removed the
+  next day for those reasons, so don't add one again. By hand,
+  `transmission-remote --torrent all --info-trackers` shows how each torrent's
+  latest announce went.
 - **Malformed is not removed:** valid Fedora entries are still checked when
   siblings are malformed, but incomplete lists cannot justify STALE/DROPPED
   cleanup alerts for their affected version. Both support parsers require
