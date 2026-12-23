@@ -4319,8 +4319,20 @@ class TestTrackerChecker(unittest.TestCase):
     def _count(self, name=NAME):
         return nt.FailureTracker(self.state, nt.FAIL_THRESHOLD).count(f'Tracker:{name}')
 
-    def _alert(self, runs, name=NAME, reason=REFUSAL):
-        return f'TRACKER:{name}: {reason} ({runs} consecutive runs)'
+    def _alert(self, runs, name=NAME, reason=REFUSAL, answered=True):
+        since = '' if answered else ', then no answer'
+        return f'TRACKER:{name}: {reason} ({runs} consecutive runs{since})'
+
+    def _runs_without_an_answer(self):
+        """Each kind of run that has no news about the torrent, as a
+        function that does one."""
+        for answer in self.NO_ANSWER:
+            yield lambda answer=answer: self._run((self.NAME, 2, self.REFUSAL, answer))
+            # Transmission has started the torrent since it was refused.
+            yield lambda answer=answer: self._run((self.NAME, 0, '', answer), age=None)
+        yield lambda: self._run((self.NAME, 2, self.REFUSAL), paused=(self.NAME,))
+        yield lambda: self._run((self.NAME, 2, self.TRANSIENT[2]))
+        yield lambda: self._run((self.NAME, 3, 'No data found!'))
 
     def test_refusal_alerts_from_the_third_consecutive_run(self):
         refused = (self.NAME, 2, self.REFUSAL)
@@ -4337,10 +4349,10 @@ class TestTrackerChecker(unittest.TestCase):
                 # Alone, a transient answer never alerts or even counts.
                 for _ in range(5):
                     self.assertEqual(self._run((self.NAME, 2, message)), set())
-                self.assertEqual(self._count(), 0)
+                self.assertFalse(self.state.exists())
                 self._run((self.NAME, 2, self.REFUSAL))
                 self._run((self.NAME, 2, self.REFUSAL))
-                for _ in range(5):
+                for _ in range(2):  # a third would end the streak
                     self.assertEqual(self._run((self.NAME, 2, message)), set())
                 self.assertEqual(self._count(), 2)
                 self.assertEqual(self._run((self.NAME, 2, self.REFUSAL)),
@@ -4372,10 +4384,13 @@ class TestTrackerChecker(unittest.TestCase):
     def test_a_started_torrent_is_asked_about_again_before_its_streak_ends(self):
         """Transmission drops a torrent's error whenever it starts it, so
         after a restart, or a pause, a refused one looks clean. That is no
-        reason to end its streak, or to skip the alert it has been raising."""
+        reason to end its streak, or to skip the alert it has been raising.
+        The list no longer has the reason, so without an answer the alert
+        goes on without one."""
         refused = (self.REFUSAL,)
         outcomes = [(refused, {self._alert(15)}, 15), (self.ACCEPTED, set(), 0)]
-        outcomes += [(answer, set(), 14) for answer in self.NO_ANSWER]
+        outcomes += [(answer, {self._alert(14, reason='refused', answered=False)}, 14)
+                     for answer in self.NO_ANSWER]
         for modern in (True, False):
             # Not announced since the restart, or announced before the pause.
             for age, latest in ((None, None), (3600, refused), (3600, self.NO_ANSWER[2])):
@@ -4429,7 +4444,9 @@ class TestTrackerChecker(unittest.TestCase):
     def test_removed_torrent_streak_is_dropped_and_distro_counters_are_kept(self):
         self.state.write_text(json.dumps({
             'Fedora': 2, 'Linux-Mint-21.3': 1, 'Tracker:gone.iso': 2,
-            f'Tracker:{self.NAME}': 1,
+            'Silent-tracker:gone.iso': 1, f'Tracker:{self.NAME}': 1,
+            # From a check for silent trackers, removed on 2026-12-23.
+            'Silent-tracker:bttracker.debian.org:6969': 24,
         }))
         self.assertEqual(self._run((self.NAME, 2, self.REFUSAL)), set())
         self.assertEqual(json.loads(self.state.read_text()), {
@@ -4482,8 +4499,12 @@ class TestTrackerChecker(unittest.TestCase):
     def test_unreadable_error_state_alerts_malformed_and_keeps_streaks(self):
         self._run((self.NAME, 2, self.REFUSAL))
         self._run((self.NAME, 2, self.REFUSAL))
-        self.assertEqual(self._run(None), {'MALFORMED:Transmission-errors'})
-        self.assertEqual(self._count(), 2)
+        self._run((self.NAME, 2, self.TRANSIENT[2]))
+        before = json.loads(self.state.read_text())
+        self.assertEqual(before, {f'Tracker:{self.NAME}': 2, f'Silent-tracker:{self.NAME}': 1})
+        for _ in range(5):
+            self.assertEqual(self._run(None), {'MALFORMED:Transmission-errors'})
+        self.assertEqual(json.loads(self.state.read_text()), before)
         self.assertEqual(self._run((self.NAME, 2, self.REFUSAL)), {self._alert(3)})
 
     def test_same_name_counts_once_per_run(self):
@@ -4501,17 +4522,19 @@ class TestTrackerChecker(unittest.TestCase):
             sibling = (self.NAME, 2, self.REFUSAL, answer)
             self._run(sibling, rows[0])
             self._run(rows[0], sibling)
-        self.assertEqual(self._count(), 7)
+        self.assertEqual(json.loads(self.state.read_text()), {f'Tracker:{self.NAME}': 7})
 
     def test_excluded_torrent_is_skipped_and_similar_names_still_alert(self):
         """An exclusion silences one exact name, even one whose streak is
         long past the threshold when it is added."""
         shorter, longer = self.NAME[:-1], f'{self.NAME}0'
-        self.state.write_text(json.dumps({f'Tracker:{self.NAME}': 96}))
+        self.state.write_text(json.dumps({f'Tracker:{self.NAME}': 96,
+                                          f'Silent-tracker:{self.NAME}': 1}))
         self._exclude(self.NAME)
         rows = [(name, 2, self.REFUSAL) for name in (shorter, self.NAME, longer)]
         self.assertEqual(self._run(*rows), set())
-        self.assertEqual(self._count(), 0)
+        self.assertEqual(json.loads(self.state.read_text()),
+                         {f'Tracker:{shorter}': 1, f'Tracker:{longer}': 1})
         self.assertEqual(self._run(*rows), set())
         self.assertEqual(self._run(*rows), {self._alert(3, name=shorter),
                                             self._alert(3, name=longer)})
@@ -4541,6 +4564,42 @@ class TestTrackerChecker(unittest.TestCase):
                     self.assertEqual(self._run((name, 2, refusal, self.ACCEPTED)), set())
                     self.assertEqual(self._count(name), 0)
 
+    def test_missed_answers_end_a_streak_only_after_three_in_a_row(self):
+        """R is a run on which the tracker refuses, - one without an answer,
+        and ! one that alerts. A tracker that misses some answers must not
+        look like it had taken the torrent back, over and over. One that is
+        down is not reported, so its refusals from before that aren't
+        either, until it has refused again for as long as at first."""
+        for runs, alerts in (('RRR-R--RR', '  !!!!!!!'),
+                             ('RRR-----', '  !!!   '),
+                             ('RRR---RRR-', '  !!!   !!'),
+                             ('RRR--R--R--R', '  !!!!!!!!!!'),
+                             ('R-R--R', '     !'),
+                             ('RR---RR', '       '),
+                             ('---RRR', '     !')):
+            for kind, unanswered in enumerate(self._runs_without_an_answer()):
+                with self.subTest(runs=runs, kind=kind):
+                    self.state.unlink(missing_ok=True)
+                    got = ''
+                    for run in runs:
+                        updates = (self._run((self.NAME, 2, self.REFUSAL)) if run == 'R'
+                                   else unanswered())
+                        got += '!' if updates else ' '
+                    self.assertEqual(got, alerts)
+
+    def test_kinds_of_missed_answers_add_up(self):
+        """It takes three in a row, not three of a kind."""
+        for _ in range(3):
+            self._run((self.NAME, 2, self.REFUSAL))
+        timeout, transient, local = (list(self._runs_without_an_answer())[i] for i in (4, 7, 8))
+        self.assertEqual(timeout(), {self._alert(3, answered=False)})
+        # What the list shows by now isn't the refusal.
+        self.assertEqual(transient(), {self._alert(3, reason='refused', answered=False)})
+        self.assertEqual(json.loads(self.state.read_text()), {
+            f'Tracker:{self.NAME}': 3, f'Silent-tracker:{self.NAME}': 2})
+        self.assertEqual(local(), set())
+        self.assertEqual(json.loads(self.state.read_text()), {})
+
     def test_an_announce_without_an_answer_holds_the_streak(self):
         """No news about the torrent either way."""
         for modern in (True, False):
@@ -4550,7 +4609,7 @@ class TestTrackerChecker(unittest.TestCase):
                     self.state.unlink(missing_ok=True)
                     self._run((self.NAME, 2, self.REFUSAL))
                     self._run((self.NAME, 2, self.REFUSAL))
-                    for _ in range(5):
+                    for _ in range(2):  # a third would end the streak
                         self.assertEqual(
                             self._run((self.NAME, 2, self.REFUSAL, answer)), set())
                     self.assertEqual(self._count(), 2)
@@ -4564,7 +4623,7 @@ class TestTrackerChecker(unittest.TestCase):
         for _ in range(13):
             self.assertEqual(
                 self._run((self.NAME, 2, self.REFUSAL, self.NO_ANSWER[2])), set())
-        self.assertEqual(self._count(), 1)
+        self.assertEqual(self._count(), 0)
 
     def test_unrecognized_answer_counts_as_a_refusal(self):
         """Only what is known not to be a refusal is left out. New or
@@ -4731,7 +4790,8 @@ class TestTrackerChecker(unittest.TestCase):
                      for label, failure in lookups.items()}
         outcomes |= {('first lookup', label): (started, [failure])
                      for label, failure in lookups.items() if label != 'no trackers'}
-        before = {f'Tracker:{self.NAME}': 2, 'Tracker:other.iso': 7, 'Tracker:gone.iso': 4}
+        before = {f'Tracker:{self.NAME}': 2, 'Tracker:other.iso': 7, 'Tracker:gone.iso': 4,
+                  'Silent-tracker:other.iso': 2}
         for (call, label), (torrents, steps) in outcomes.items():
             with self.subTest(label, call=call):
                 self.state.write_text(json.dumps(before))
@@ -5019,8 +5079,8 @@ class TestMain(unittest.TestCase):
     def test_refusal_keeps_alerting_through_a_transmission_restart(self):
         """End to end: the restart takes the error out of the list, but the
         alert that has been raised for days goes on, without a run that
-        looks like a recovery. It ends when the tracker accepts the
-        torrent, or pauses while there's no answer."""
+        looks like a recovery, and through a run without an answer. It ends
+        when the tracker accepts the torrent."""
         self.iso_dir.mkdir()
         name, refusal = 'debian-13.8.0-amd64-netinst.iso', 'torrent not found'
         refused, silent = (refusal,), ('Tracker did not respond', False, True)
@@ -5044,9 +5104,12 @@ class TestMain(unittest.TestCase):
             out = io.StringIO()
             with patch('sys.stdout', out):
                 outputs.append((self._run_main(argv=['tracker']), out.getvalue()))
-        alerts = [(1, f'TRACKER:{name}: {refusal} ({runs} consecutive runs)\n')
-                  for runs in (71, 72, 73)]
-        self.assertEqual(outputs, [*alerts[:2], (0, ''), alerts[2], (0, '')])
+        self.assertEqual(outputs, [
+            (1, f'TRACKER:{name}: {refusal} (71 consecutive runs)\n'),
+            (1, f'TRACKER:{name}: {refusal} (72 consecutive runs)\n'),
+            (1, f'TRACKER:{name}: refused (72 consecutive runs, then no answer)\n'),
+            (1, f'TRACKER:{name}: {refusal} (73 consecutive runs)\n'),
+            (0, '')])
         self.assertEqual(json.loads((self.tmp / 'failures.json').read_text()), {})
 
     def test_alerts_survive_a_display_that_fails_at_any_point(self):
@@ -5352,6 +5415,7 @@ class TestMain(unittest.TestCase):
         self.assertIn('TRACKER:<name>', out)
         self.assertIn('HTTP 5xx, 429 and 408 answers', out)
         self.assertIn('Runs that got no answer', out)
+        self.assertIn(f'and {nt.FAIL_THRESHOLD} of those in a row end the alert', out)
 
     def test_unknown_checker_name_is_usage_error_before_lock(self):
         """An unknown checker name is a usage error (exit 2, valid

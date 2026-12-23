@@ -63,7 +63,7 @@ cover a whole release instead of repeating for each file.
 | `MALFORMED:<source>` | Upstream metadata is unusable or incomplete. Usable parts are still checked, but incomplete data never triggers a removal alert. `MALFORMED:Transmission-errors` means Transmission's own error fields were unreadable. |
 | `DOWN:<domain>` | Three fetches in a row from that source failed; the reason and count follow. |
 | `DOWN:Ubuntu-EOL (ubuntu.com)` | Ubuntu's support schedule couldn't be fetched (a stale copy from ubuntu.com's cache counts as a failure), and the cached schedule is missing, at least 72 hours old, or future-dated. Can fire on the first failure. |
-| `TRACKER:<torrent>` | The torrent's tracker refused it on three runs in a row, for example as not authorized; the reason and count follow. Runs that got no answer never count, nor do temporary errors such as HTTP 503. |
+| `TRACKER:<torrent>` | The torrent's tracker refused it on three runs in a row, for example as not authorized; the reason and count follow. Runs that got no answer never count, nor do temporary errors such as HTTP 503, and three of those in a row end the alert. |
 | `UNSAFE:<name>` | An upstream name would lead outside the download directory. |
 | `EXCEPTION:<checker>` | A checker crashed; details follow. |
 | `ERROR:...` | A local prerequisite or state operation failed. If the torrent list can't be read, `ERROR:transmission: ...` ends the run before any checks. The tracker check also raises it, without ending the run, if Transmission can't announce a refused torrent again or say how that went. |
@@ -90,14 +90,15 @@ commit the torrent's name to `TRACKER_EXCLUSIONS` in `new-torrents.py`, and
 delete it again afterwards. Removing the torrent instead turns the alert into
 `NEW:` for as long as the distribution offers it.
 
-A tracker that doesn't answer at all isn't reported, because only its operator
-can fix that. `transmission-remote --torrent all --info-trackers` shows how
-each torrent's latest announce went. Torrents that list more than one tracker
-aren't checked.
+A tracker that is down isn't reported, because only its operator can fix that.
+If it refused a torrent before, that alert stays on for two more runs and
+starts over if the tracker still refuses the torrent once it's back.
+`transmission-remote --torrent all --info-trackers` shows how each torrent's
+latest announce went. Torrents that list more than one tracker aren't checked.
 
 Runtime state lives in `~/.config/new-torrents/`: `lock` keeps runs from
-overlapping, `failures.json` counts consecutive fetch failures per source and
-consecutive tracker refusals per torrent, and `ubuntu-eol.json` and
+overlapping; `failures.json` counts consecutive fetch failures per source, and
+a tracker's refusals and missed answers per torrent; `ubuntu-eol.json` and
 `mint-supported.json` cache the support data.
 
 In production the checker runs hourly from cron, and the cron wrapper turns

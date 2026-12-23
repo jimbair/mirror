@@ -121,20 +121,23 @@ Keep them (and their comments) intact when refactoring.
   `TRACKER:<name>: <reason> (N consecutive runs)` once it has lasted
   `FAIL_THRESHOLD` runs, counted as `Tracker:<name>` in `failures.json`.
   Getting no answer, HTTP 5xx, 429 and 408 answers, and local errors (code 3)
-  neither count nor reset a streak; a successful announce resets it, even with
-  a tracker warning (code 1), and a removed torrent's counter is dropped.
-  Showing no error doesn't reset it, because Transmission also clears the error
-  whenever it starts a torrent, such as after a restart. Look up the latest
-  announce of a torrent that has a streak but no error, and unless that
-  succeeded, treat it like one that shows a refusal. An unknown error state
-  alerts `MALFORMED:Transmission-errors` and leaves every counter alone. The
-  reason is the tracker's own text: keep it on one bounded line, escaped with
-  `_printable()`. `TRACKER_EXCLUSIONS` is the one deliberate exception to the
-  alert contract: exact names of torrents whose refusal is already reported
-  upstream, grouped under the ticket's link and skipped by `TrackerChecker`
-  only. Delete a group once its ticket is fixed. Tests must patch the list and
-  never rely on its shipped entries, so that deleting them changes nothing
-  else.
+  don't count. One or two such runs in a row leave the streak and its alert as
+  they are, or a tracker that misses some answers would look like a recovery
+  each time; `FAIL_THRESHOLD` in a row, counted as `Silent-tracker:<name>`, end
+  both, because the tracker is down by then and an outage isn't reported. That
+  is a deliberate exception to the alert contract. A successful announce resets
+  the streak, even with a tracker warning (code 1), and a removed torrent's
+  counters are dropped. Showing no error doesn't reset it, because Transmission
+  also clears the error whenever it starts a torrent, such as after a restart.
+  Look up the latest announce of a torrent that has a streak but no error, and
+  unless that succeeded, treat it like one that shows a refusal. An unknown
+  error state alerts `MALFORMED:Transmission-errors` and leaves every counter
+  alone. The reason is the tracker's own text: keep it on one bounded line,
+  escaped with `_printable()`. `TRACKER_EXCLUSIONS` is the only other one:
+  exact names of torrents whose refusal is already reported upstream, grouped
+  under the ticket's link and skipped by `TrackerChecker` only. Delete a group
+  once its ticket is fixed. Tests must patch the list and never rely on its
+  shipped entries, so that deleting them changes nothing else.
 - **Ask first, then judge:** only a successful announce clears Transmission's
   error, so a later try that times out or can't connect leaves an earlier
   refusal showing, for hours if the tracker stays down. Never count the

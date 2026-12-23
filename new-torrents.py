@@ -282,15 +282,16 @@ class FailureTracker:
 
     Thread-safety: every counter name belongs to exactly one checker
     thread (Mint owns Linux-Mint/-VERSION/-Supported, Ubuntu owns
-    Ubuntu/Ubuntu-EOL, TrackerChecker owns every "Tracker:" name, the
-    rest own their distro name), so no two threads ever update the same
-    counter, and save() runs once on the main thread after the executor
-    drains. The lock exists for names(): TrackerChecker lists its own
-    counters to retire the ones for recovered or removed torrents, and
-    iterating the shared dict while another thread adds or deletes its
-    key raises RuntimeError. It makes each call atomic, not a sequence
-    of calls: a counter shared between threads would still need its
-    increment and threshold check done as one locked step.
+    Ubuntu/Ubuntu-EOL, TrackerChecker owns every "Tracker:" and
+    "Silent-tracker:" name, the rest own their distro name), so no two
+    threads ever update the same counter, and save() runs once on the
+    main thread after the executor drains. The lock exists for names():
+    TrackerChecker lists its own counters to retire the ones for
+    recovered or removed torrents, and iterating the shared dict while
+    another thread adds or deletes its key raises RuntimeError. It makes
+    each call atomic, not a sequence of calls: a counter shared between
+    threads would still need its increment and threshold check done as
+    one locked step.
     """
 
     def __init__(self, path: Path, threshold: int) -> None:
@@ -2541,19 +2542,27 @@ class TrackerChecker(Checker):
     refused it on FAIL_THRESHOLD consecutive runs, counted per torrent in
     the failures file.
 
-    Getting no answer says nothing about the torrent, so it neither
-    counts towards nor resets a streak. Neither does an HTTP 5xx, 429 or
-    408 answer, which means the tracker is overloaded or down (a torrent
+    Getting no answer says nothing about the torrent, so such a run
+    doesn't count towards a streak. Neither does an HTTP 5xx, 429 or 408
+    answer, which means the tracker is overloaded or down (a torrent
     showing one is left to Transmission's own retries, because an
     overloaded tracker should be asked less often, not more), nor a local
-    error, which stops the torrent announcing. A clean announce ends the
-    streak, even with a tracker warning, which arrives with a successful
-    answer, and so does removing the torrent. Showing no error is not
-    enough: Transmission also drops the error whenever it starts a
-    torrent, so after a restart a refused one looks clean until its
-    tracker answers. A torrent with a streak but no error is therefore
-    looked up, and unless its latest announce succeeded, it is announced
-    again and judged like the ones that show a refusal.
+    error, which stops the torrent announcing.
+
+    One or two such runs in a row leave the streak and its alert as they
+    are: a tracker that misses some answers would otherwise look like it
+    had taken the torrent back, over and over. FAIL_THRESHOLD in a row
+    end both, because by then the tracker is down, and an outage is not
+    reported (see below). If it still refuses the torrent once it is
+    back, that has to last FAIL_THRESHOLD runs again.
+
+    A clean announce ends the streak, even with a tracker warning, which
+    arrives with a successful answer, and so does removing the torrent.
+    Showing no error is not enough: Transmission also drops the error
+    whenever it starts a torrent, so after a restart a refused one looks
+    clean until its tracker answers. A torrent with a streak but no error
+    is therefore looked up, and unless its latest announce succeeded, it
+    is announced again and judged like the ones that show a refusal.
 
     A tracker that is down is deliberately not reported. A refusal is
     about one torrent, and can be repaired or reported upstream; an
@@ -2572,12 +2581,12 @@ class TrackerChecker(Checker):
 
     Alerts:
       TRACKER:NAME: REASON (N consecutive runs) - the tracker has refused
-          the torrent on N consecutive runs, including this one and
-          leaving out any where it gave no answer. Download the .torrent
-          again: upstream may have re-issued it under the same name. If
-          the fresh copy has the same info hash, report the refusal
-          upstream; removing a torrent upstream still lists only trades
-          this alert for NEW
+          the torrent on N consecutive runs, leaving out any where it gave
+          no answer; "then no answer" follows N if this is one of those.
+          Download the .torrent again: upstream may have re-issued it
+          under the same name. If the fresh copy has the same info hash,
+          report the refusal upstream; removing a torrent upstream still
+          lists only trades this alert for NEW
       MALFORMED:Transmission-errors - the snapshot's error fields were
           missing or invalid, so no streak was counted or ended
       ERROR:transmission: DETAIL - Transmission couldn't be told to
@@ -2585,9 +2594,11 @@ class TrackerChecker(Checker):
           no streak was counted or ended
     """
 
-    # Counter names in the shared failures file are this prefix plus the
-    # exact torrent name. No distro counter name contains a colon.
+    # Counter names in the shared failures file are these prefixes plus the
+    # exact torrent name: runs on which its tracker refused it, and runs
+    # since then without an answer. No distro counter name has a colon.
     _COUNTER_PREFIX = 'Tracker:'
+    _SILENT_PREFIX = 'Silent-tracker:'
 
     # tr_stat_errtype values (see _TORRENT_ERROR_CODES).
     _NO_ERROR = 0
@@ -2766,18 +2777,31 @@ class TrackerChecker(Checker):
             return
 
         # End the streaks of torrents that announced cleanly or are gone.
-        for counter in self._failures.names(self._COUNTER_PREFIX):
-            name = counter.removeprefix(self._COUNTER_PREFIX)
-            if name not in refused and name not in inconclusive:
-                self._failures.clear(counter)
+        for prefix in (self._COUNTER_PREFIX, self._SILENT_PREFIX):
+            for counter in self._failures.names(prefix):
+                name = counter.removeprefix(prefix)
+                if name not in refused and name not in inconclusive:
+                    self._failures.clear(counter)
 
-        for name, message in sorted(refused.items()):
-            counter = self._COUNTER_PREFIX + name
-            self._failures.increment(counter)
+        # On a run without an answer, the list still has the last refusal,
+        # unless Transmission has started the torrent since.
+        last_refusal = {torrent.name: torrent.message for torrent in showing_refusal}
+        for name in sorted(refused.keys() | inconclusive):
+            counter, silent = self._COUNTER_PREFIX + name, self._SILENT_PREFIX + name
+            if name in refused:
+                self._failures.increment(counter)
+                self._failures.clear(silent)
+            elif self._failures.count(counter):
+                self._failures.increment(silent)
+                if self._failures.at_threshold(silent):
+                    self._failures.clear(counter)
+                    self._failures.clear(silent)
             if self._failures.at_threshold(counter):
-                runs = self._failures.count(counter)
-                self.alert(f'TRACKER:{name}: {self._one_line(message)} '
-                           f'({runs} consecutive runs)')
+                reason = refused.get(name, last_refusal.get(name, 'refused'))
+                runs = f'{self._failures.count(counter)} consecutive runs'
+                if name not in refused:
+                    runs += ', then no answer'
+                self.alert(f'TRACKER:{name}: {self._one_line(reason)} ({runs})')
 
 
 ########
@@ -2959,7 +2983,8 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
             '  TRACKER:<name>  the torrent\'s tracker keeps refusing it (e.g. "not\n'
             '                  authorized"); the reason and consecutive-run\n'
             '                  count follow. Runs that got no answer never\n'
-            '                  count, nor do HTTP 5xx, 429 and 408 answers\n'
+            '                  count, nor do HTTP 5xx, 429 and 408 answers,\n'
+            f'                  and {FAIL_THRESHOLD} of those in a row end the alert\n'
             '  <domain>        that upstream domain returned an empty or error\n'
             '                  response'
         ),
