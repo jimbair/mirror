@@ -28,6 +28,7 @@ import sys
 import tempfile
 import threading
 import time
+import tracemalloc
 import unittest
 import urllib.error
 import zlib
@@ -1240,18 +1241,28 @@ class TestCheckerBase(unittest.TestCase):
         self.assertIn('encoded response exceeds 8 bytes', next(iter(c.updates)))
 
     def test_fetch_bounds_decompression_for_each_supported_encoding(self):
-        body = b'x' * 1024
+        """The limit has to stop the decompression itself. Checking the
+        length afterwards would also refuse the page, but only once all of
+        it is in memory."""
+        body = b'x' * (8 << 20)
         raw = zlib.compressobj(wbits=-zlib.MAX_WBITS)
         raw_body = raw.compress(body) + raw.flush()
         for encoding, encoded in (('gzip', gzip.compress(body)),
                                   ('deflate', zlib.compress(body)),
                                   ('deflate', raw_body)):
-            with self.subTest(encoding=encoding, body=encoded):
+            with self.subTest(encoding=encoding, wrapped=encoded is not raw_body):
                 c = self._checker()
                 c._MAX_DECODED_BYTES = 32
                 with patch('urllib.request.urlopen',
                            return_value=http_response(encoded, encoding)):
-                    self.assertFalse(c.fetch('https://example.com/x', 'svc'))
+                    tracemalloc.start()
+                    try:
+                        self.assertFalse(c.fetch('https://example.com/x', 'svc'))
+                        _, peak = tracemalloc.get_traced_memory()
+                    finally:
+                        tracemalloc.stop()
+                self.assertLess(peak, 1 << 20)
+                self.assertIn('decoded response exceeds 32 bytes', c._last_failure_reason)
                 self.assertEqual(c._page, '')
 
     def test_fetch_accepts_bodies_exactly_at_size_limits(self):
@@ -2569,12 +2580,14 @@ class TestUbuntuChecker(unittest.TestCase):
         )
 
     def test_beta_and_snapshot_filtered(self):
-        """Beta and snapshot ISOs must not produce alerts."""
-        updates = self._run()
-        self.assertFalse(
-            any('beta' in u.lower() or 'snapshot' in u.lower() for u in updates),
-            f'Beta/snapshot leaked into alerts: {updates}',
-        )
+        """Beta and snapshot ISOs must not produce alerts. One that leaked
+        would alert as its version, at a time when that is supported."""
+        stable = '<td>ubuntu-24.04-desktop-amd64.iso</td>\n'
+        for name in ('ubuntu-24.10-beta-amd64.iso', 'ubuntu-24.10-snapshot1-amd64.iso',
+                     'ubuntu-24.10-Beta-amd64.iso'):
+            with self.subTest(name=name):
+                self.assertEqual(self._run(page=f'{stable}<td>{name}</td>\n', now=(2025, 1)),
+                                 {'MISSING:*buntu*.iso', 'NEW:Ubuntu-24.04'})
 
     def test_minified_tracker_keeps_stable_entries_next_to_prereleases(self):
         for iso in UBUNTU_ISOS:
@@ -5095,8 +5108,13 @@ class TestMain(unittest.TestCase):
             else:
                 self.fail('child process never acquired the lock in time')
 
-            ret = self._run_main()
+            # As above, only the message tells this from the missing ISO_DIR.
+            buf = io.StringIO()
+            with patch('sys.stdout', buf):
+                ret = self._run_main()
             self.assertEqual(ret, 1)
+            self.assertIn('another instance is already running', buf.getvalue())
+            self.query.assert_not_called()
         finally:
             holder.terminate()
             holder.wait(timeout=5)
@@ -5594,7 +5612,7 @@ class TestMain(unittest.TestCase):
         acquired -- a failed invocation must not create the lockfile."""
         buf = io.StringIO()
         with patch('sys.stderr', buf):
-            ret = nt.main(argv=['definitely-not-a-checker'])
+            ret = self._run_main(argv=['definitely-not-a-checker'])
         self.assertEqual(ret, 2)
         out = buf.getvalue()
         self.assertIn("unknown checker 'definitely-not-a-checker'", out)
@@ -5794,13 +5812,20 @@ class TestSelfUpdate(unittest.TestCase):
                 self.assert_unchanged()
 
     def test_incomplete_or_oversized_download_preserves_the_installed_script(self):
-        for source, length in ((self.source, len(self.source) + 10),
-                               (self.source, 'invalid'),
-                               (b'x' * (nt.MAX_UPDATE_BYTES + 1), None)):
+        # Too long by one byte, but otherwise a valid script.
+        padding = b'#' * (nt.MAX_UPDATE_BYTES + 1 - len(self.source))
+        for source, length, message in (
+                (self.source, len(self.source) + 10, 'incomplete download'),
+                (self.source, 'invalid', 'no valid Content-Length'),
+                (self.source + padding, None, 'exceeds the 2 MiB size limit')):
             with self.subTest(length=length), \
                     patch('urllib.request.urlopen', return_value=self.response(source, length)):
                 self.assertEqual(self.run_update(), 1)
+                self.assertIn(message, self.stderr.getvalue())
                 self.assert_unchanged()
+        with patch('urllib.request.urlopen',
+                   return_value=self.response(self.source + padding[1:])):
+            self.assertEqual(self.run_update(), 0, self.stderr.getvalue())
 
     def test_real_http_premature_eof_is_rejected(self):
         headers = f'Content-Length: {len(self.source) + 10}\r\n'.encode()
