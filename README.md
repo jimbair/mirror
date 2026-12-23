@@ -60,7 +60,7 @@ cover a whole release instead of repeating for each file.
 | `EOL:<line>` | Local files for a release past its support policy. |
 | `DROPPED:<line>` | Local files for a release no longer offered upstream. |
 | `MISSING:<glob>` | No local files match that distro's expected glob. |
-| `MALFORMED:<source>` | Upstream metadata is unusable or incomplete. Usable parts are still checked, but incomplete data never triggers a removal alert. `MALFORMED:Transmission-errors` means Transmission's own error fields were unreadable. |
+| `MALFORMED:<source>` | Upstream metadata is unusable or incomplete. Usable parts are still checked, but incomplete data never triggers a removal alert. `MALFORMED:Transmission-errors` means Transmission's own error fields were unreadable. `MALFORMED:Ubuntu-EOL: ...` names the support dates in doubt; if it lasts and Canonical's page is right, delete `ubuntu-eol.json` as it says. |
 | `DOWN:<domain>` | Three fetches in a row from that source failed; the reason and count follow. |
 | `DOWN:Ubuntu-EOL (ubuntu.com)` | Ubuntu's support schedule couldn't be fetched (a stale copy from ubuntu.com's cache counts as a failure), and the cached schedule is missing, at least 72 hours old, or future-dated. Can fire on the first failure. |
 | `TRACKER:<torrent>` | The torrent's tracker refused it on three runs in a row, for example as not authorized; the reason and count follow. Runs that got no answer never count, nor do temporary errors such as HTTP 503, and three of those in a row end the alert. |

@@ -1659,7 +1659,9 @@ class UbuntuChecker(Checker):
       MALFORMED:Ubuntu-EOL     - support-schedule page returned no usable dates
                                   (a response the server marks X-Cache-Status:
                                   STALE or UPDATING is treated as an outage,
-                                  not this)
+                                  not this). If the dates themselves are the
+                                  problem, it says which, and what to do if
+                                  they turn out to be right
       DOWN:Ubuntu-EOL (ubuntu.com) - the schedule fetch failed (or was
                                   served from an expired cache) and the
                                   cached schedule is missing, 72h+ old, or
@@ -1683,9 +1685,13 @@ class UbuntuChecker(Checker):
                                  re.DOTALL | re.IGNORECASE)
     _SCHED_CELL_RE  = re.compile(r'<t[dh][^>]*>(.*?)</t[dh]>',
                                  re.DOTALL | re.IGNORECASE)
-    # Any other year is a typo, and must be refused while parsing: once
-    # saved, it would make _eol_cache_load() discard the whole cache.
-    _SCHED_YEARS = range(1900, 2101)
+    # How many years after a release its support can end, at most. The
+    # longest so far are 15 for an LTS release, with every paid add-on, and
+    # under 2 for an interim one, so there is room for Canonical to add more.
+    _LTS_YEARS = 20
+    _INTERIM_YEARS = 3
+    # What ScheduleData's maps of dates are called in an alert, in order.
+    _SCHED_TIERS = ('standard support', 'ESM', 'support')
     _SCHED_MONTHS = {
         'jan': 1, 'feb': 2, 'mar': 3, 'apr': 4, 'may': 5, 'jun': 6,
         'jul': 7, 'aug': 8, 'sep': 9, 'oct': 10, 'nov': 11, 'dec': 12,
@@ -1760,10 +1766,9 @@ class UbuntuChecker(Checker):
                 for cell in self._SCHED_CELL_RE.findall(row_html)]
 
     def _sched_ym(self, cell: str) -> tuple[int, int] | None:
-        """First (year, month) found in a schedule cell, else None, also
-        for a year outside _SCHED_YEARS."""
+        """First (year, month) found in a schedule cell, else None."""
         m = self._SCHED_DATE_RE.search(cell)
-        if not m or int(m.group(2)) not in self._SCHED_YEARS:
+        if not m:
             return None
         return (int(m.group(2)), self._SCHED_MONTHS[m.group(1).lower()[:3]])
 
@@ -1772,6 +1777,56 @@ class UbuntuChecker(Checker):
         """Keep the latest (year, month) per line in ends."""
         if ym is not None and (line not in ends or ym > ends[line]):
             ends[line] = ym
+
+    def _implausible_end(self, data: ScheduleData) -> str:
+        """Which support end can't be right, or '' if all of them can.
+
+        A typo on the page has to be caught before it is cached. A date
+        that is too late is otherwise accepted as an extension, and then
+        the corrected page looks like it shortened support, so every run
+        alerts until the wrong date has passed (see _lost_support). Meanwhile
+        a release past its support counts as supported, and its ISOs as NEW.
+        """
+        for tier, ends in zip(self._SCHED_TIERS, data[:3]):
+            for line, (year, month) in ends.items():
+                released, spring_or_fall = line.split('.')
+                # LTS releases are the spring ones of even years.
+                longest = (self._LTS_YEARS if int(released) % 2 == 0 and spring_or_fall != '10'
+                           else self._INTERIM_YEARS)
+                if not 0 <= year - (2000 + int(released)) <= longest:
+                    return f"{line} {tier} can't end in {year:04d}-{month:02d}"
+        return ''
+
+    def _lost_support(self, cached: ScheduleData, data: ScheduleData,
+                      now: tuple[int, int]) -> str:
+        """How the page falls short of the cache, or '' if it doesn't.
+
+        Losing or shortening an unexpired tier is suspicious, even if other
+        rows and all table headers survived: ubuntu.com has several caches,
+        and not every old copy is marked as one. max_end combines all
+        tables: a lost legacy row can leave the same key backed only by an
+        earlier, expired ESM date. Flag genuine upstream cuts too rather
+        than silently making an active line eligible for cleanup. Nothing
+        but deleting the cache accepts those, so say how.
+
+        Compare each tier's end month rather than the whole line: ESM can
+        expire while legacy support remains active.
+        """
+        lost: dict[str, str] = {}
+        for tier, old, new in zip(self._SCHED_TIERS, cached[:3], data[:3]):
+            for line, end in old.items():
+                if end >= now and (line not in new or new[line] < end):
+                    # Once per line. The last tier decides when it is EOL.
+                    what = ('now ends {:04d}-{:02d}'.format(*new[line]) if line in new
+                            else 'is no longer listed')
+                    lost[line] = f'{line} {tier} {what}, was ' + '{:04d}-{:02d}'.format(*end)
+        if not lost:
+            return ''
+        shown = [lost[line] for line in sorted(lost, key=ver_key, reverse=True)]
+        if len(shown) > 3:
+            shown[3:] = [f'and {len(shown) - 3} more']
+        return (f"{'; '.join(shown)}. An old copy of the page can cause this. "
+                f'If it lasts and is right, delete {self._eol_cache_path}')
 
     def _eol_lines(
         self, now: tuple[int, int] | None = None,
@@ -1788,12 +1843,13 @@ class UbuntuChecker(Checker):
 
         The live page is parsed fresh every run and the parsed dates
         are cached on disk as a side effect (_eol_cache_save); if the
-        page is unfetchable or yields no dates — malformed pages still
-        alert MALFORMED:Ubuntu-EOL — the last-known-good cached schedule
-        is loaded and the verdict re-derived from its dates at the
-        current clock. Fetch failures only alert if the cache is missing
-        or at least 72 hours old. The cache stores dates, not a verdict,
-        so EOL decisions still advance as the clock moves.
+        page is unfetchable, or yields no dates or doubtful ones —
+        malformed pages still alert MALFORMED:Ubuntu-EOL — the
+        last-known-good cached schedule is loaded and the verdict
+        re-derived from its dates at the current clock. Fetch failures
+        only alert if the cache is missing or at least 72 hours old. The
+        cache stores dates, not a verdict, so EOL decisions still advance
+        as the clock moves.
 
         Returns None only when the schedule is unusable AND no cached
         schedule exists: the caller then fails open and tracks every
@@ -1816,23 +1872,18 @@ class UbuntuChecker(Checker):
                              'list-of-releases/', 'Ubuntu-EOL')
         if fetched:
             data = self._parse_schedule()
-            if data is not None and cached is not None:
-                # Losing or shortening an unexpired tier is suspicious,
-                # even if other rows and all table headers survived.
-                # max_end combines all tables: a lost legacy row can leave
-                # the same key backed only by an earlier, expired ESM date.
-                # Flag genuine upstream cuts too rather than silently
-                # making an active line eligible for cleanup. But pruning
-                # expired rows must not freeze every subsequent update:
-                # retain those dates so old tracker ISOs stay EOL, while
-                # fresh values replace cached dates for present rows.
-                # Compare each tier's end month rather than the whole
-                # line: ESM can expire while legacy support remains active.
-                if any(end >= now and (line not in new or new[line] < end)
-                       for old, new in zip(cached[:3], data[:3])
-                       for line, end in old.items()):
+            problem = ''
+            if data is not None:
+                problem = self._implausible_end(data)
+                if not problem and cached is not None:
+                    problem = self._lost_support(cached, data, now)
+                if problem:
                     data = None
-                else:
+                elif cached is not None:
+                    # Pruning expired rows must not freeze every subsequent
+                    # update: retain those dates so old tracker ISOs stay
+                    # EOL, while fresh values replace cached dates for
+                    # present rows.
                     data = ScheduleData(
                         std_end=cached.std_end | data.std_end,
                         esm_end=cached.esm_end | data.esm_end,
@@ -1848,11 +1899,12 @@ class UbuntuChecker(Checker):
                 except OSError as e:
                     self.alert(f'ERROR:Ubuntu-EOL-cache: {self._describe_fetch_error(e)}')
             else:
-                # The page is malformed or lost/shortened unexpired support.
-                # Alert rather than silently disabling the filter, even though
-                # the cached schedule below rescues this run's verdict --
-                # the broken page is still worth surfacing.
-                self.alert('MALFORMED:Ubuntu-EOL')
+                # The page is malformed, has a date that can't be right, or
+                # lost/shortened unexpired support. Alert rather than silently
+                # disabling the filter, even though the cached schedule below
+                # rescues this run's verdict -- the broken page is still worth
+                # surfacing.
+                self.alert('MALFORMED:Ubuntu-EOL' + (f': {problem}' if problem else ''))
         else:
             # An HTTP failure is different from malformed HTML. Continue
             # trying upstream on every run, but alert only when the last
@@ -2008,13 +2060,13 @@ class UbuntuChecker(Checker):
     # silently misplace a line's EOL, whereas a missing one just fails
     # open for one run (self-healed by the next healthy parse).
 
-    @classmethod
-    def _eol_ym_map(cls, raw: object) -> dict[str, tuple[int, int]] | None:
+    @staticmethod
+    def _eol_ym_map(raw: object) -> dict[str, tuple[int, int]] | None:
         """Validate and convert one tier's raw JSON map of
         line -> [year, month], or None on any shape deviation: a value
         that isn't a two-element int list (bools rejected despite being
         an int subclass), a month outside 1..12, or a year outside
-        _SCHED_YEARS (a zero or two-digit year would silently mark every
+        1900..2100 (a zero or two-digit year would silently mark every
         line EOL)."""
         if not isinstance(raw, dict):
             return None
@@ -2024,7 +2076,7 @@ class UbuntuChecker(Checker):
                     or not isinstance(ym, list) or len(ym) != 2
                     or any(not isinstance(x, int) or isinstance(x, bool)
                            for x in ym)
-                    or ym[0] not in cls._SCHED_YEARS
+                    or not 1900 <= ym[0] <= 2100
                     or not 1 <= ym[1] <= 12):
                 return None
             out[line] = (ym[0], ym[1])

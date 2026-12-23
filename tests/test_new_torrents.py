@@ -2331,6 +2331,11 @@ class TestUbuntuChecker(unittest.TestCase):
         c.check()
         return c.updates
 
+    def _lost(self, what):
+        """The alert for a page that has less support than the cache."""
+        return (f'MALFORMED:Ubuntu-EOL: {what}. An old copy of the page can cause '
+                f'this. If it lasts and is right, delete {self.eol_cache}')
+
     def test_eol_line_not_alerted(self):
         """A line past the end of every support tier (12.04 in the
         fixture) is dropped before alerting: its unmirrored point release
@@ -3032,6 +3037,8 @@ class TestUbuntuChecker(unittest.TestCase):
     def _old_schedule():
         return re.sub(r'<tr><td>Ubuntu 26\.04 LTS.*?</tr>', '', UBUNTU_SCHEDULE_PAGE)
 
+    _OLD_SCHEDULE_LOSS = '26.04 support is no longer listed, was 2041-04'
+
     def _wire_eol(self, body, cache_headers=b'', failures=None, now_ts=None):
         """Run _eol_lines() through the real fetch() and HTTP parser, so
         the X-Cache-Status handling is exercised rather than mocked."""
@@ -3049,7 +3056,7 @@ class TestUbuntuChecker(unittest.TestCase):
         fresh = self.eol_cache.stat().st_mtime + 60
         # Control: without a stale marker this copy is a real regression.
         c, _ = self._wire_eol(self._old_schedule(), now_ts=fresh)
-        self.assertEqual(c.updates, {'MALFORMED:Ubuntu-EOL'})
+        self.assertEqual(c.updates, {self._lost(self._OLD_SCHEDULE_LOSS)})
         for headers in (
                 self._STALE,
                 b'X-Cache-Status: UPDATING from content-cache-il3/1\r\n',
@@ -3070,7 +3077,7 @@ class TestUbuntuChecker(unittest.TestCase):
                         b'X-Cache-Status: REVALIDATED from content-cache-il3/1\r\n'):
             with self.subTest(headers=headers):
                 c, _ = self._wire_eol(self._old_schedule(), headers, now_ts=fresh)
-                self.assertEqual(c.updates, {'MALFORMED:Ubuntu-EOL'})
+                self.assertEqual(c.updates, {self._lost(self._OLD_SCHEDULE_LOSS)})
 
     def test_stale_schedule_extends_the_failure_streak(self):
         """A stale answer counts as one more failure instead of resetting
@@ -3161,40 +3168,69 @@ class TestUbuntuChecker(unittest.TestCase):
         first_table = UBUNTU_SCHEDULE_PAGE.split('</table>', 1)[0] + '</table>'
         missing_row = re.sub(r'<tr><td>Ubuntu 20.04 ESM.*?</tr>', '',
                              UBUNTU_SCHEDULE_PAGE)
-        for schedule in (first_table, missing_row,
-                         UBUNTU_SCHEDULE_PAGE.replace('Apr 2019', 'unknown'),
-                         UBUNTU_SCHEDULE_PAGE.replace('</tr></table>', '</table>', 1)):
+        for schedule, alert in (
+                (first_table, 'MALFORMED:Ubuntu-EOL'),
+                (missing_row, self._lost('20.04 ESM is no longer listed, was 2030-04')),
+                (UBUNTU_SCHEDULE_PAGE.replace('Apr 2019', 'unknown'), 'MALFORMED:Ubuntu-EOL'),
+                (UBUNTU_SCHEDULE_PAGE.replace('</tr></table>', '</table>', 1),
+                 'MALFORMED:Ubuntu-EOL')):
             with self.subTest(schedule=schedule):
                 updates = self._run(page=tracker, schedule=schedule,
                                     now=UBUNTU_FROZEN_NOW)
-                self.assertIn('MALFORMED:Ubuntu-EOL', updates)
+                self.assertIn(alert, updates)
                 self.assertNotIn('NEW:Ubuntu-12.04.5', updates)
                 self.assertEqual(self.eol_cache.read_bytes(), cache)
 
-    def test_impossible_year_is_malformed_and_keeps_the_cache(self):
-        """The cache loader refuses years outside 1900-2100. Saving one
-        would lose the whole cache, and with it the check for lost rows,
-        without a word until the next failed fetch."""
-        self._run(now=UBUNTU_FROZEN_NOW)
-        cache = self.eol_cache.read_bytes()
+    def test_implausible_end_is_malformed_and_never_cached(self):
+        """A date that is too late used to be cached as an extension. The
+        corrected page then looked like it had shortened support, so every
+        run alerted until the wrong date had passed, and until then a
+        release past its support alerted as NEW."""
         page = ('<td>ubuntu-24.10-desktop-amd64.iso</td>\n'
                 '<td>ubuntu-26.04-desktop-amd64.iso</td>\n')
-        # A past interim's end, and both columns of a current LTS release.
-        for good, bad in (('Jul 2025', 'Jul 2205'), ('May 2031', 'May 0231'),
-                          ('Apr 2041', 'Apr 2401'), ('Apr 2041', 'Apr 1041')):
+        healthy = {'MISSING:*buntu*.iso', 'NEW:Ubuntu-26.04'}
+        for good, bad, problem in (
+                # Of an interim release, a digit each.
+                ('Jul 2025', 'Jul 2035', "24.10 standard support can't end in 2035-07"),
+                ('Jul 2025', 'Jul 2205', "24.10 standard support can't end in 2205-07"),
+                # Each tier of an LTS release.
+                ('May 2031', 'May 0231', "26.04 standard support can't end in 0231-05"),
+                ('Apr 2019', 'Apr 2091', "12.04 ESM can't end in 2091-04"),
+                ('Apr 2041', 'Apr 2401', "26.04 support can't end in 2401-04"),
+                ('Apr 2041', 'Apr 1041', "26.04 support can't end in 1041-04")):
+            typo = UBUNTU_SCHEDULE_PAGE.replace(good, bad)
+            self.assertNotEqual(typo, UBUNTU_SCHEDULE_PAGE)
             with self.subTest(date=bad):
-                self.assertIn(good, UBUNTU_SCHEDULE_PAGE)
+                self.eol_cache.unlink(missing_ok=True)
+                # Without a cache there is nothing to filter 24.10 by.
                 self.assertEqual(
-                    self._run(page=page, now=UBUNTU_FROZEN_NOW,
-                              schedule=UBUNTU_SCHEDULE_PAGE.replace(good, bad)),
-                    {'MISSING:*buntu*.iso', 'NEW:Ubuntu-26.04', 'MALFORMED:Ubuntu-EOL'})
+                    self._run(page=page, schedule=typo, now=UBUNTU_FROZEN_NOW),
+                    healthy | {'NEW:Ubuntu-24.10', f'MALFORMED:Ubuntu-EOL: {problem}'})
+                self.assertFalse(self.eol_cache.exists())
+                self.assertEqual(self._run(page=page, now=UBUNTU_FROZEN_NOW), healthy)
+                cache = self.eol_cache.read_bytes()
+                self.assertEqual(
+                    self._run(page=page, schedule=typo, now=UBUNTU_FROZEN_NOW),
+                    healthy | {f'MALFORMED:Ubuntu-EOL: {problem}'})
                 self.assertEqual(self.eol_cache.read_bytes(), cache)
-        for year, usable in ((1899, False), (1900, True), (2100, True), (2101, False)):
-            with self.subTest(year=year):
-                c = make_checker(nt.UbuntuChecker, self.tmp)
-                self.assertEqual(c._sched_ym(f'Jul {year}'), (year, 7) if usable else None)
-                self.assertEqual(c._eol_ym_map({'24.10': [year, 7]}),
-                                 {'24.10': (year, 7)} if usable else None)
+                # Nothing is left of it once the page is right again.
+                self.assertEqual(self._run(page=page, now=UBUNTU_FROZEN_NOW), healthy)
+
+    def test_plausible_support_lengths(self):
+        """Up to 20 years for LTS releases, up to 3 for interim ones."""
+        c = make_checker(nt.UbuntuChecker, self.tmp)
+        for line, years, plausible in (
+                ('26.04', 15, True), ('26.04', 20, True), ('26.04', 21, False),
+                ('6.06', 20, True), ('6.06', 21, False), ('26.04', 0, True), ('26.04', -1, False),
+                ('26.10', 1, True), ('26.10', 3, True), ('26.10', 4, False),
+                ('25.04', 3, True), ('25.04', 4, False), ('25.10', -1, False)):
+            with self.subTest(line=line, years=years):
+                end = {line: (2000 + int(line.split('.')[0]) + years, 7)}
+                data = nt.ScheduleData(std_end={}, esm_end={}, max_end=end, lts_lines=frozenset())
+                self.assertEqual(c._implausible_end(data) == '', plausible)
+        c._page = (Path(__file__).parent / 'fixtures' / 'ubuntu-schedule.html').read_text(
+            encoding='utf-8')
+        self.assertEqual(c._implausible_end(c._parse_schedule()), '')
 
     def test_pruned_historical_rows_preserve_eol_and_accept_new_schedule_dates(self):
         self._run(now=UBUNTU_FROZEN_NOW)
@@ -3262,21 +3298,53 @@ class TestUbuntuChecker(unittest.TestCase):
         self.assertEqual(parsed.max_end['16.04'], (2026, 4))
         for _ in range(2):
             self.assertEqual(self._run(status=status, page=tracker, schedule=incomplete,
-                                       now=UBUNTU_FROZEN_NOW), {'MALFORMED:Ubuntu-EOL'})
+                                       now=UBUNTU_FROZEN_NOW),
+                             {self._lost('16.04 support now ends 2026-04, was 2031-04')})
             self.assertEqual(self.eol_cache.read_bytes(), cache)
 
     def test_shorter_unexpired_dates_are_rejected_for_each_support_tier(self):
         self._run(now=UBUNTU_FROZEN_NOW)
         cache = self.eol_cache.read_bytes()
-        for old, new in (('May 2031', 'May 2030'),  # standard
-                         ('Apr 2030', 'Apr 2029'),  # ESM
-                         ('Apr 2031', 'Apr 2030'),  # maximum, still active
-                         ('Apr 2031', 'Apr 2026')):  # maximum, now expired
+        for old, new, alert in (
+                ('May 2031', 'May 2030', '26.04 standard support now ends 2030-05, was 2031-05'),
+                ('Apr 2030', 'Apr 2029', '20.04 ESM now ends 2029-04, was 2030-04'),
+                # The last of all tiers: still active, and expired by now.
+                ('Apr 2031', 'Apr 2030', '16.04 support now ends 2030-04, was 2031-04'),
+                ('Apr 2031', 'Apr 2026', '16.04 support now ends 2026-04, was 2031-04')):
             with self.subTest(old=old, new=new):
                 schedule = UBUNTU_SCHEDULE_PAGE.replace(old, new)
                 updates = self._run(schedule=schedule, now=UBUNTU_FROZEN_NOW)
-                self.assertIn('MALFORMED:Ubuntu-EOL', updates)
+                self.assertIn(self._lost(alert), updates)
                 self.assertEqual(self.eol_cache.read_bytes(), cache)
+
+    def test_lost_support_alert_names_each_line_once_and_stays_short(self):
+        """Newest releases first, because those matter most. When several
+        tiers of a line are affected, the one that decides its EOL is
+        shown."""
+        c = make_checker(nt.UbuntuChecker, self.tmp)
+        c._eol_cache_path = self.eol_cache
+
+        def data(**lines):
+            ends = {name.strip('_').replace('_', '.'): end for name, end in lines.items()}
+            return nt.ScheduleData(std_end=ends, esm_end={}, max_end=dict(ends),
+                                   lts_lines=frozenset())
+
+        full = data(_9_10=(2030, 1), _24_10=(2030, 2), _25_04=(2030, 3), _25_10=(2030, 4),
+                    _26_10=(2030, 5))
+        now = (2030, 1)
+        self.assertEqual(c._lost_support(full, full, now), '')
+        self.assertEqual(c._lost_support(full, data(), (2030, 6)), '')
+        for page, lost in (
+                (data(_9_10=(2030, 1), _24_10=(2030, 1), _25_04=(2031, 3), _25_10=(2030, 4)),
+                 '26.10 support is no longer listed, was 2030-05; '
+                 '24.10 support now ends 2030-01, was 2030-02'),
+                (data(),
+                 '26.10 support is no longer listed, was 2030-05; '
+                 '25.10 support is no longer listed, was 2030-04; '
+                 '25.04 support is no longer listed, was 2030-03; and 2 more')):
+            with self.subTest(lost=lost):
+                self.assertEqual('MALFORMED:Ubuntu-EOL: ' + c._lost_support(full, page, now),
+                                 self._lost(lost))
 
     def test_shortened_end_date_is_rejected_until_the_cached_end_month_passes(self):
         self._run(now=UBUNTU_FROZEN_NOW)
@@ -3286,10 +3354,11 @@ class TestUbuntuChecker(unittest.TestCase):
             with self.subTest(now=now):
                 updates = self._run(schedule=schedule, now=now)
                 if now == (2031, 4):
-                    self.assertIn('MALFORMED:Ubuntu-EOL', updates)
+                    self.assertIn(self._lost('16.04 support now ends 2030-04, was 2031-04'),
+                                  updates)
                     self.assertEqual(self.eol_cache.read_bytes(), cache)
                 else:
-                    self.assertNotIn('MALFORMED:Ubuntu-EOL', updates)
+                    self.assertFalse([u for u in updates if u.startswith('MALFORMED:')])
                     cached = self._failing_eol_fetch(UBUNTU_PAGE)._eol_cache_load()
                     self.assertEqual(cached.max_end['16.04'], (2030, 4))
 
@@ -3302,10 +3371,11 @@ class TestUbuntuChecker(unittest.TestCase):
             with self.subTest(now=now):
                 updates = self._run(schedule=schedule, now=now)
                 if now == (2030, 4):
-                    self.assertIn('MALFORMED:Ubuntu-EOL', updates)
+                    self.assertIn(self._lost('20.04 ESM is no longer listed, was 2030-04'),
+                                  updates)
                     self.assertEqual(self.eol_cache.read_bytes(), cache)
                 else:
-                    self.assertNotIn('MALFORMED:Ubuntu-EOL', updates)
+                    self.assertFalse([u for u in updates if u.startswith('MALFORMED:')])
                     cached = self._failing_eol_fetch(UBUNTU_PAGE)._eol_cache_load()
                     self.assertEqual(cached.esm_end['20.04'], (2030, 4))
                     self.assertEqual(cached.max_end['25.10'], (2026, 7))
