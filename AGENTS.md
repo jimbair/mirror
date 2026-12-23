@@ -172,13 +172,13 @@ Keep them (and their comments) intact when refactoring.
 - **Malformed is not removed:** valid Fedora entries are still checked when
   siblings are malformed, but incomplete lists cannot justify STALE/DROPPED
   cleanup alerts for their affected version. Both support parsers require
-  complete table structure before replacing their caches. Ubuntu retains
+  complete table structure before replacing their caches, and Ubuntu's refuses
+  any year its cache loader would, or one typo would void the cache. It retains
   cached dates for pruned expired tiers and accepts extensions or corrections
-  to expired dates. Losing or shortening an unexpired tier alerts and
-  preserves the old cache. The maximum end date combines all four tables:
-  a surviving expired ESM row must not hide lost active legacy coverage.
-  Cached Mint absence can classify only archive versions known at cache time
-  as EOL.
+  to expired dates. Losing or shortening an unexpired tier alerts and preserves
+  the old cache. The maximum end date combines all four tables: a surviving
+  expired ESM row must not hide lost active legacy coverage. Cached Mint
+  absence can classify only archive versions known at cache time as EOL.
 - **State-write errors:** report them without discarding completed alerts or
   the freshly parsed support verdict. Close the display even if persistence
   fails. The display itself is expendable: once it can't write to stderr, it

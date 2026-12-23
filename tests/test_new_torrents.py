@@ -3137,6 +3137,31 @@ class TestUbuntuChecker(unittest.TestCase):
                 self.assertNotIn('NEW:Ubuntu-12.04.5', updates)
                 self.assertEqual(self.eol_cache.read_bytes(), cache)
 
+    def test_impossible_year_is_malformed_and_keeps_the_cache(self):
+        """The cache loader refuses years outside 1900-2100. Saving one
+        would lose the whole cache, and with it the check for lost rows,
+        without a word until the next failed fetch."""
+        self._run(now=UBUNTU_FROZEN_NOW)
+        cache = self.eol_cache.read_bytes()
+        page = ('<td>ubuntu-24.10-desktop-amd64.iso</td>\n'
+                '<td>ubuntu-26.04-desktop-amd64.iso</td>\n')
+        # A past interim's end, and both columns of a current LTS release.
+        for good, bad in (('Jul 2025', 'Jul 2205'), ('May 2031', 'May 0231'),
+                          ('Apr 2041', 'Apr 2401'), ('Apr 2041', 'Apr 1041')):
+            with self.subTest(date=bad):
+                self.assertIn(good, UBUNTU_SCHEDULE_PAGE)
+                self.assertEqual(
+                    self._run(page=page, now=UBUNTU_FROZEN_NOW,
+                              schedule=UBUNTU_SCHEDULE_PAGE.replace(good, bad)),
+                    {'MISSING:*buntu*.iso', 'NEW:Ubuntu-26.04', 'MALFORMED:Ubuntu-EOL'})
+                self.assertEqual(self.eol_cache.read_bytes(), cache)
+        for year, usable in ((1899, False), (1900, True), (2100, True), (2101, False)):
+            with self.subTest(year=year):
+                c = make_checker(nt.UbuntuChecker, self.tmp)
+                self.assertEqual(c._sched_ym(f'Jul {year}'), (year, 7) if usable else None)
+                self.assertEqual(c._eol_ym_map({'24.10': [year, 7]}),
+                                 {'24.10': (year, 7)} if usable else None)
+
     def test_pruned_historical_rows_preserve_eol_and_accept_new_schedule_dates(self):
         self._run(now=UBUNTU_FROZEN_NOW)
         schedule = re.sub(r'<tr><td>Ubuntu 12\.04(?: ESM| LTS).*?</tr>', '',

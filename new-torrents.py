@@ -1690,6 +1690,9 @@ class UbuntuChecker(Checker):
                                  re.DOTALL | re.IGNORECASE)
     _SCHED_CELL_RE  = re.compile(r'<t[dh][^>]*>(.*?)</t[dh]>',
                                  re.DOTALL | re.IGNORECASE)
+    # Any other year is a typo, and must be refused while parsing: once
+    # saved, it would make _eol_cache_load() discard the whole cache.
+    _SCHED_YEARS = range(1900, 2101)
     _SCHED_MONTHS = {
         'jan': 1, 'feb': 2, 'mar': 3, 'apr': 4, 'may': 5, 'jun': 6,
         'jul': 7, 'aug': 8, 'sep': 9, 'oct': 10, 'nov': 11, 'dec': 12,
@@ -1764,9 +1767,10 @@ class UbuntuChecker(Checker):
                 for cell in self._SCHED_CELL_RE.findall(row_html)]
 
     def _sched_ym(self, cell: str) -> tuple[int, int] | None:
-        """First (year, month) found in a schedule cell, else None."""
+        """First (year, month) found in a schedule cell, else None, also
+        for a year outside _SCHED_YEARS."""
         m = self._SCHED_DATE_RE.search(cell)
-        if not m:
+        if not m or int(m.group(2)) not in self._SCHED_YEARS:
             return None
         return (int(m.group(2)), self._SCHED_MONTHS[m.group(1).lower()[:3]])
 
@@ -2006,13 +2010,13 @@ class UbuntuChecker(Checker):
     # silently misplace a line's EOL, whereas a missing one just fails
     # open for one run (self-healed by the next healthy parse).
 
-    @staticmethod
-    def _eol_ym_map(raw: object) -> dict[str, tuple[int, int]] | None:
+    @classmethod
+    def _eol_ym_map(cls, raw: object) -> dict[str, tuple[int, int]] | None:
         """Validate and convert one tier's raw JSON map of
         line -> [year, month], or None on any shape deviation: a value
         that isn't a two-element int list (bools rejected despite being
         an int subclass), a month outside 1..12, or a year outside
-        1900..2100 (a zero or two-digit year would silently mark every
+        _SCHED_YEARS (a zero or two-digit year would silently mark every
         line EOL)."""
         if not isinstance(raw, dict):
             return None
@@ -2022,7 +2026,7 @@ class UbuntuChecker(Checker):
                     or not isinstance(ym, list) or len(ym) != 2
                     or any(not isinstance(x, int) or isinstance(x, bool)
                            for x in ym)
-                    or not 1900 <= ym[0] <= 2100
+                    or ym[0] not in cls._SCHED_YEARS
                     or not 1 <= ym[1] <= 12):
                 return None
             out[line] = (ym[0], ym[1])
