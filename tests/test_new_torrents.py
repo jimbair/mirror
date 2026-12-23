@@ -3827,6 +3827,30 @@ class TestFedoraChecker(unittest.TestCase):
                 self.assertEqual(self._run(status=local, page=page), {
                     'MALFORMED:Fedora-Tracker', 'NEW:Fedora-43'})
 
+    def test_renamed_version_is_malformed_not_dropped(self):
+        """Only a bare number is a release here, so one under another name
+        used to be passed over like a pre-release, and its directories
+        alerted as DROPPED."""
+        local = 'Fedora-Workstation-Live-x86_64-44'
+        (self.tmp / local).mkdir()
+        for name in ('Fedora 44', 'fedora-44', 'f44', '44.0', '44-Beta', '44_', 'Rawhide'):
+            with self.subTest(name=name):
+                page = json.dumps([
+                    {'name': name, 'torrents': [{'torrent': f'{local}.torrent'}]},
+                    {'name': '45', 'torrents': [
+                        {'torrent': 'Fedora-Workstation-Live-x86_64-45.torrent'}]}])
+                # The others are still checked.
+                self.assertEqual(self._run(status=local, page=page),
+                                 {'MALFORMED:Fedora-Tracker', 'NEW:Fedora-45'})
+
+    def test_every_form_of_prerelease_name_is_passed_over(self):
+        local = 'Fedora-Workstation-Live-x86_64-44'
+        (self.tmp / local).mkdir()
+        page = json.dumps([
+            {'name': name, 'torrents': [{'torrent': f'{local}{name[2:]}.torrent'}]}
+            for name in ('44', '45_Alpha', '45_Beta', '45_RC1', '45_RC-1.2', '45_Beta TC3')])
+        self.assertEqual(self._run(status=local, page=page), set())
+
     def test_unidentified_entry_cannot_make_a_known_version_stale(self):
         local = 'Fedora-Workstation-Live-x86_64-42'
         (self.tmp / local).mkdir()

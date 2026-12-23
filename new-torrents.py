@@ -1335,6 +1335,10 @@ class FedoraChecker(Checker):
       NEW:DIR    - torrent directory absent from disk and unknown to transmission
       ORPHAN:DIR - torrent directory present on disk but unknown to transmission
       STALE:DIR  - torrent directory present on disk but removed from the tracker
+
+      MALFORMED:Fedora-Tracker - the JSON is unusable, or has a version whose
+                                 name is neither a release nor a pre-release;
+                                 nothing is called DROPPED or STALE by it
     """
 
     def check(self) -> None:
@@ -1370,7 +1374,11 @@ class FedoraChecker(Checker):
                 unidentified_versions = True
                 continue
             name = entry.get('name')
-            if not isinstance(name, str) or not name:
+            # Versions are named after a release ('45') or a pre-release
+            # ('45_Beta'). Any other name could be a release under a new
+            # scheme, such as 'Fedora 45': passing over it like a pre-release
+            # would call that release DROPPED while it is still offered.
+            if not isinstance(name, str) or not re.fullmatch(r'\d+(_.+)?', name):
                 unidentified_versions = True
                 continue
             seen_versions.add(name)
