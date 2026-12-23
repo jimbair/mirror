@@ -99,22 +99,25 @@ Keep them (and their comments) intact when refactoring.
   fetch-failure name with another thread, its increment and threshold check
   must become one locked operation.
 - **Failure thresholding:** a domain is only reported down after
-  `FAIL_THRESHOLD` (3) consecutive failures; transient outages are swallowed
-  by design. Mint directory counters are per release, so healthy siblings
-  cannot reset a persistent outage. The Ubuntu support schedule is the one
-  exception (`_DEFERRED_FAILURE_NAMES`): its failures are still counted, but
-  `DOWN:Ubuntu-EOL` is keyed on cache age instead. It stays silent while the
-  cached schedule is under 72 hours old, and fires on the first failure
-  when the cache is missing, older, or dated in the future. A response that
-  ubuntu.com's cache marks `X-Cache-Status: STALE` or `UPDATING` (first word
-  of any entry) is a failed fetch for that source
-  (`_STALE_IS_FAILURE_NAMES`), never a parsed page. Ubuntu and Mint fall back to validated
-  support caches (`ubuntu-eol.json` and `mint-supported.json`), preventing
-  transient outages or partial parses from replacing reliable metadata.
-- **Tracker refusals:** `TrackerChecker` starts from Transmission's
-  per-torrent error in the shared snapshot. Transmission sets error 2 when a
-  tracker answers an announce with a failure reason or a non-200 status, and
-  sets it only for torrents with a single tracker. A refusal alerts
+  `FAIL_THRESHOLD` (3) consecutive failures; transient outages are swallowed by
+  design. Mint directory counters are per release, so healthy siblings cannot
+  reset a persistent outage. A directory that can't be read, even the newest
+  one, only skips its own release's file checks: if it also hid the other
+  releases' alerts, the runs before `DOWN:` would look like a recovery. The
+  Ubuntu support schedule is the one exception (`_DEFERRED_FAILURE_NAMES`): its
+  failures are still counted, but `DOWN:Ubuntu-EOL` is keyed on cache age
+  instead. It stays silent while the cached schedule is under 72 hours old, and
+  fires on the first failure when the cache is missing, older, or dated in the
+  future. A response that ubuntu.com's cache marks `X-Cache-Status: STALE` or
+  `UPDATING` (first word of any entry) is a failed fetch for that source
+  (`_STALE_IS_FAILURE_NAMES`), never a parsed page. Ubuntu and Mint fall back
+  to validated support caches (`ubuntu-eol.json` and `mint-supported.json`),
+  preventing transient outages or partial parses from replacing reliable
+  metadata.
+- **Tracker refusals:** `TrackerChecker` starts from Transmission's per-torrent
+  error in the shared snapshot. Transmission sets error 2 when a tracker
+  answers an announce with a failure reason or a non-200 status, and sets it
+  only for torrents with a single tracker. A refusal alerts
   `TRACKER:<name>: <reason> (N consecutive runs)` once it has lasted
   `FAIL_THRESHOLD` runs, counted as `Tracker:<name>` in `failures.json`.
   Getting no answer, HTTP 5xx, 429 and 408 answers, and local errors (code 3)

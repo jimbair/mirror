@@ -1060,6 +1060,29 @@ class MintChecker(Checker):
         m = self._VERSION_RE.search(filename)
         return m.group(1) if m else None
 
+    def _listed_isos(self, ver: str) -> list[str] | None:
+        """The ISOs listed in one version's own directory. None means the
+        listing couldn't be read; an empty list means it has no ISOs, which
+        alerts.
+
+        Each directory has its own outage history. Sharing one counter
+        lets a healthy current-directory fetch erase an older supported
+        directory's persistent failure before it can reach the threshold.
+        """
+        if not self.fetch(f'https://pub.linuxmint.io/stable/{ver}/',
+                          f'Linux-Mint-{ver}'):
+            return None
+        if not self.body_ok('pub.linuxmint.io'):
+            return None
+        # This listing is already scoped to the version's directory, so
+        # (unlike Debian/Ubuntu) every ISO here belongs to it by
+        # construction — no per-filename version filtering needed.
+        isos = sorted(re.findall(r'href="(linuxmint-[^"]+\.iso)"', self._page))
+        # Directory exists but lists no ISOs; structure drift.
+        if not isos:
+            self.alert(f'MALFORMED:Linux-Mint-{ver}')
+        return isos
+
     def check(self) -> None:
         if not self.fetch('https://pub.linuxmint.io/stable/', 'Linux-Mint'):
             return
@@ -1080,28 +1103,20 @@ class MintChecker(Checker):
 
         current = sorted(versions, key=ver_key)[-1]
 
-        # Each directory has its own outage history. Sharing one counter
-        # lets this healthy current-directory fetch erase an older supported
-        # directory's persistent failure before it can reach the threshold.
-        if not self.fetch(f'https://pub.linuxmint.io/stable/{current}/',
-                          f'Linux-Mint-{current}'):
-            return
-        if not self.body_ok('pub.linuxmint.io'):
-            return
-
-        # This listing is already scoped to the current version's directory,
-        # so (unlike Debian/Ubuntu) every upstream_iso here is current by
-        # construction — no per-filename version filtering needed on this side.
-        upstream_isos = sorted(re.findall(r'href="(linuxmint-[^"]+\.iso)"', self._page))
-        # Version directory structure could change; alert and bail if it does
-        if not upstream_isos:
-            self.alert(f'MALFORMED:Linux-Mint-{current}')
-            return
+        # Without this listing, only the current version's own files can't
+        # be checked, so don't bail: alerts for the other releases have to
+        # keep repeating. The failure itself isn't reported for a run or
+        # two, so bailing made those runs look like a recovery.
+        upstream_isos = self._listed_isos(current)
+        # A brand-new directory can still be empty: nothing to mirror yet.
+        # One that couldn't be read is no reason to doubt the release.
+        current_is_empty = upstream_isos == []
 
         local_isos = sorted(self.iso_dir.glob('linuxmint-*.iso'))
         if not local_isos:
             self.alert('MISSING:linuxmint-*.iso')
-            self.alert(f'NEW:Linux-Mint-{current}')
+            if not current_is_empty:
+                self.alert(f'NEW:Linux-Mint-{current}')
             return
 
         # Reuse parsed versions for release presence, supported-release
@@ -1114,14 +1129,15 @@ class MintChecker(Checker):
 
         if not local_current:
             # Nothing for the new release yet: one alert beats one per file.
-            self.alert(f'NEW:Linux-Mint-{current}')
+            if not current_is_empty:
+                self.alert(f'NEW:Linux-Mint-{current}')
         else:
             # Already partway through mirroring; fall back to per-file checks
             # so stragglers and orphans still surface individually.
-            for iso in upstream_isos:
+            for iso in upstream_isos or ():
                 self.check_iso(iso)
 
-        upstream_set = set(upstream_isos)
+        upstream_set = set(upstream_isos or ())
 
         # download_all.php is the one-stop support anchor: it lists only
         # currently supported releases. Each listed version is tracked:
@@ -1156,16 +1172,8 @@ class MintChecker(Checker):
                     # Supported, but nothing mirrored for it yet.
                     self.alert(f'NEW:Linux-Mint-{ver}')
                     continue
-                if not self.fetch(f'https://pub.linuxmint.io/stable/{ver}/',
-                                  f'Linux-Mint-{ver}'):
-                    continue
-                if not self.body_ok('pub.linuxmint.io'):
-                    continue
-                isos = sorted(re.findall(r'href="(linuxmint-[^"]+\.iso)"',
-                                         self._page))
+                isos = self._listed_isos(ver)
                 if not isos:
-                    # Directory exists but lists no ISOs; structure drift.
-                    self.alert(f'MALFORMED:Linux-Mint-{ver}')
                     continue
                 for iso in isos:
                     self.check_iso(iso)
@@ -1186,8 +1194,10 @@ class MintChecker(Checker):
                 self.alert(f'STALE:{path.name}')
             elif ver == current:
                 # Current-version file dropped from the listing; unusual
-                # enough to keep visible individually.
-                self.alert(f'STALE:{path.name}')
+                # enough to keep visible individually. Without a listing,
+                # nothing is known to have been dropped.
+                if upstream_isos:
+                    self.alert(f'STALE:{path.name}')
             elif (supported is not None and ver not in supported
                   and (eol_known is None or ver in eol_known)):
                 # Past EOL per download_all.php; group per version.

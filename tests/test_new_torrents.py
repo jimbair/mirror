@@ -1510,9 +1510,74 @@ class TestMintChecker(unittest.TestCase):
             (self.tmp / iso).write_bytes(b'x' * 100)
         updates = self._run(
             status='linuxmint-22.3-cinnamon-64bit.iso linuxmint-22.3-mate-64bit.iso',
-            pages=[bare_major_index, '<html>nothing published yet</html>'],
+            pages=[bare_major_index, '<html>nothing published yet</html>',
+                   mint_support_page('22.3'),
+                   '<a href="linuxmint-22.3-cinnamon-64bit.iso">'
+                   '<a href="linuxmint-22.3-mate-64bit.iso">'],
         )
         self.assertEqual(updates, {'MALFORMED:Linux-Mint-23'})
+
+    def _run_without_directory(self, broken, local, page=None):
+        """A run in which 22.0, the newest release, or another one has a
+        directory that can't be read, or holds this page instead. Counts
+        failures like fetch() does. 22.0 and 21.3 are supported."""
+        pages = {
+            'Linux-Mint': '<a href="20.3/">20.3/</a>' + MINT_INDEX,
+            'Linux-Mint-22.0': MINT_VER,
+            'Linux-Mint-21.3': MINT_VER_21_3,
+            'Linux-Mint-Supported': MINT_SUPPORTED_BOTH,
+        }
+        for name in local:
+            (self.tmp / name).write_bytes(b'x')
+        c = make_checker(nt.MintChecker, self.tmp, known_torrents=' '.join(local))
+
+        def fetch(url, name):
+            if name == broken and page is None:
+                c._page = ''
+                c._record_failure(name, 'pub.linuxmint.io', 'HTTP 503')
+                return False
+            c._page = page if name == broken else pages[name] + _PAD
+            return True
+
+        c.fetch = fetch
+        c.check()
+        return c.updates
+
+    def test_an_unreadable_directory_only_hides_its_own_release(self):
+        """A failure isn't reported until the third run. If it also hid the
+        alerts for other releases, the runs before that would come out
+        clean and look like a recovery. That went for the newest release's
+        directory, while any other was only skipped."""
+        eol = 'linuxmint-20.3-cinnamon-64bit.iso'
+        mate = 'linuxmint-21.3-mate-64bit.iso'
+        for broken, local, expected in (
+                ('Linux-Mint-22.0', [*MINT_ISOS, eol],
+                 {'EOL:Linux-Mint-20.3', 'NEW:Linux-Mint-21.3'}),
+                ('Linux-Mint-22.0', [*MINT_ISOS, mate],
+                 {'NEW:linuxmint-21.3-cinnamon-64bit.iso'}),
+                ('Linux-Mint-21.3', [MINT_ISOS[0], mate, eol],
+                 {'EOL:Linux-Mint-20.3', f'NEW:{MINT_ISOS[1]}'})):
+            # Not fetched, cut short, and without a single ISO.
+            for page, alert in ((None, set()), ('<html>', {'pub.linuxmint.io'}),
+                                ('<html>' + _PAD, {f'MALFORMED:{broken}'})):
+                with self.subTest(broken=broken, local=local, page=page):
+                    for path in self.tmp.glob('*.iso'):
+                        path.unlink()
+                    self.assertEqual(
+                        self._run_without_directory(broken, local, page), expected | alert)
+
+    def test_newest_release_stays_new_while_its_directory_is_unreadable(self):
+        """Nothing of it is mirrored, whatever its listing says, unless
+        that is known to be empty."""
+        for local, others in (([], {'MISSING:linuxmint-*.iso'}),
+                              (['linuxmint-21.3-cinnamon-64bit.iso',
+                                'linuxmint-21.3-mate-64bit.iso'], set())):
+            for page, expected in ((None, {'NEW:Linux-Mint-22.0'}),
+                                   ('<html>', {'NEW:Linux-Mint-22.0', 'pub.linuxmint.io'}),
+                                   ('<html>' + _PAD, {'MALFORMED:Linux-Mint-22.0'})):
+                with self.subTest(local=local, page=page):
+                    self.assertEqual(self._run_without_directory(
+                        'Linux-Mint-22.0', local, page), expected | others)
 
     def test_bare_major_filenames_also_recognized_not_just_the_directory(self):
         """Confirmed against a live Mint mirror: the very first release of
