@@ -578,6 +578,20 @@ class _FakeTTY(io.StringIO):
         # still say what it claims to stand in for.
 
 
+class _BrokenStderr(_FakeTTY):
+    """A stderr whose reader goes away after a number of writes."""
+
+    def __init__(self, writes) -> None:
+        super().__init__()
+        self.writes_left = writes
+
+    def write(self, text: str) -> int:
+        if not self.writes_left:
+            raise BrokenPipeError(32, 'Broken pipe')
+        self.writes_left -= 1
+        return super().write(text)
+
+
 class TestStatusDisplay(unittest.TestCase):
     """StatusDisplay writes ANSI cursor-control codes to stderr; these tests
     capture that output rather than parsing it visually."""
@@ -667,6 +681,35 @@ class TestStatusDisplay(unittest.TestCase):
         with patch('sys.stderr', buf):
             d.close()
         self.assertIn('CheckerA', buf.getvalue())
+
+    def test_a_failed_write_ends_the_display_and_nothing_else(self):
+        """Whichever write is the first to fail. The next ones go nowhere
+        instead of raising again."""
+        def show():
+            d = nt.StatusDisplay(['CheckerA', 'CheckerB'])
+            try:
+                d.start('CheckerA')
+                d.update('CheckerA', 'fetching')
+                d.finish('CheckerA', 1)
+                d.error('CheckerB')
+            finally:
+                d.close()
+            d.write()
+
+        # Keep the refresh thread out of it, so that the count is exact.
+        with patch.object(nt.StatusDisplay, '_refresh_loop'):
+            working = _BrokenStderr(writes=10_000)
+            with patch('sys.stderr', working):
+                show()
+                self.assertIs(sys.stderr, working)
+            needed = 10_000 - working.writes_left
+            self.assertGreater(needed, 20)
+            for writes in range(needed):
+                broken = _BrokenStderr(writes)
+                with self.subTest(writes=writes), patch('sys.stderr', broken):
+                    show()
+                    self.assertIsNot(sys.stderr, broken)
+                    self.addCleanup(sys.stderr.close)
 
     def test_error_marks_done_and_errored(self):
         """error() is distinct from finish(): it's for a checker crashing,
@@ -5156,6 +5199,67 @@ class TestMain(unittest.TestCase):
                   for runs in (71, 72, 73)]
         self.assertEqual(outputs, [*alerts[:2], (0, ''), alerts[2], (0, '')])
         self.assertEqual(json.loads((self.tmp / 'failures.json').read_text()), {})
+
+    def test_alerts_survive_a_display_that_fails_at_any_point(self):
+        """Up to and including the blank line that sets them apart."""
+        self.iso_dir.mkdir()
+
+        def run(stderr):
+            out = io.StringIO()
+            with patch('sys.stdout', out), patch('sys.stderr', stderr), \
+                 patch.object(nt.StatusDisplay, '_refresh_loop'), \
+                 patch.object(nt.ArchChecker, 'check', lambda c: c.alert('NEW:arch')):
+                code = self._run_main(argv=['arch', '--verbose'])
+                if sys.stderr is not stderr:
+                    sys.stderr.close()
+            return code, out.getvalue()
+
+        working = _BrokenStderr(writes=10_000)
+        self.assertEqual(run(working), (1, 'NEW:arch\n'))
+        self.assertTrue(working.getvalue().endswith('\n\n'))
+        for writes in range(10_000 - working.writes_left):
+            with self.subTest(writes=writes):
+                self.assertEqual(run(_BrokenStderr(writes)), (1, 'NEW:arch\n'))
+
+    def test_closed_stderr_costs_neither_alerts_nor_counts_nor_the_exit_code(self):
+        """`--verbose 2>&1 >alerts | head` in a real process, because what
+        Python does with an unusable stderr at exit is part of it. The
+        pipe's reader is gone before the display writes its first line. The
+        display isn't plain ASCII, so what replaces stderr has to take that
+        in any locale, as stderr itself does."""
+        self.iso_dir.mkdir()
+        program = (
+            'import importlib.util, sys\n'
+            'from pathlib import Path\n'
+            'spec = importlib.util.spec_from_file_location("new_torrents", sys.argv[1])\n'
+            'nt = importlib.util.module_from_spec(spec)\n'
+            'spec.loader.exec_module(nt)\n'
+            'nt.ISO_DIR, nt.FAIL_FILE, nt.LOCK_FILE = map(Path, sys.argv[2:5])\n'
+            'nt._load_transmission_inventory = lambda: nt.TransmissionInventory(frozenset(), ())\n'
+            'def check(self):\n'
+            '    self._failures.increment("Arch")\n'
+            '    self.updates.update(sys.argv[5:])\n'
+            'nt.ArchChecker.check = check\n'
+            'sys.exit(nt.main(["arch", "--verbose"]))\n')
+        state = self.tmp / 'failures.json'
+        ascii_locale = {**os.environ, 'LC_ALL': 'C', 'PYTHONUTF8': '0',
+                        'PYTHONCOERCECLOCALE': '0'}
+        for alerts in ([], ['NEW:Arch-2026.12.01', 'STALE:archlinux.iso']):
+            with self.subTest(alerts=alerts):
+                state.unlink(missing_ok=True)
+                reader, stderr = os.pipe()
+                os.close(reader)
+                try:
+                    process = subprocess.Popen(
+                        [sys.executable, '-B', '-c', program, str(SCRIPT_PATH), str(self.iso_dir),
+                         str(state), str(self.tmp / 'lock'), *alerts],
+                        stdout=subprocess.PIPE, stderr=stderr, text=True, env=ascii_locale)
+                finally:
+                    os.close(stderr)
+                output, _ = process.communicate(timeout=30)
+                self.assertEqual((process.returncode, output.splitlines()),
+                                 (1 if alerts else 0, alerts))
+                self.assertEqual(json.loads(state.read_text()), {'Arch': 1})
 
     def test_tracker_refusal_alerts_through_main_on_the_third_refusal(self):
         """End to end, in the legacy envelope's spelling: refusals are

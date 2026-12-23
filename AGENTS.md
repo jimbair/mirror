@@ -181,7 +181,9 @@ Keep them (and their comments) intact when refactoring.
   as EOL.
 - **State-write errors:** report them without discarding completed alerts or
   the freshly parsed support verdict. Close the display even if persistence
-  fails. State loaders treat invalid JSON and non-UTF-8 files as corrupt.
+  fails. The display itself is expendable: once it can't write to stderr, it
+  gives up without ending the run or changing the exit code. State loaders
+  treat invalid JSON and non-UTF-8 files as corrupt.
 - **HTTP bounds:** encoded responses are limited to 8 MiB and decompressed
   bodies to 16 MiB. A 30-second read budget is checked between bounded reads,
   alongside a 10-second socket timeout; it is not an OS-level DNS watchdog.

@@ -442,7 +442,7 @@ class StatusDisplay:
         # tick), corrupting the live display.
         initial_lines = [self._render_line(name) for name in names]
         for line in initial_lines:
-            print(line, file=sys.stderr)
+            self.write(line)
         self._last_rows = [self._physical_rows(line) for line in initial_lines]
 
         # Background thread redraws every second so elapsed timers tick
@@ -450,6 +450,20 @@ class StatusDisplay:
         self._stop_refresh = threading.Event()
         self._refresh_thread = threading.Thread(target=self._refresh_loop, daemon=True)
         self._refresh_thread.start()
+
+    @staticmethod
+    def write(text: str = '', end: str = '\n') -> None:
+        """Write to stderr, or give up on it once that fails, as it does
+        after `--verbose 2>&1 | head` has seen enough. The display is only
+        a convenience, and an error raised here would end the run without
+        printing its alerts or saving the failure counts. Replacing the
+        stream, rather than only skipping later writes, also lets Python
+        flush it at exit; failing at that changes the exit code to 120."""
+        try:
+            print(text, file=sys.stderr, end=end)
+        except OSError:
+            # The display isn't plain ASCII, and the locale might be.
+            sys.stderr = open(os.devnull, 'w', encoding='utf-8')
 
     # Public interface called by Checker
 
@@ -532,14 +546,14 @@ class StatusDisplay:
         # it into one whole-block erase avoids relying on that.
         old_total = sum(self._last_rows)
         if old_total:
-            print(self._CURSOR_UP.format(old_total), file=sys.stderr, end='')
+            self.write(self._CURSOR_UP.format(old_total), end='')
         for _ in range(old_total):
-            print(self._ERASE_LINE, file=sys.stderr)
+            self.write(self._ERASE_LINE)
         if old_total:
-            print(self._CURSOR_UP.format(old_total), file=sys.stderr, end='')
+            self.write(self._CURSOR_UP.format(old_total), end='')
 
         for line in rendered:
-            print(line, file=sys.stderr)
+            self.write(line)
 
         self._last_rows = [self._physical_rows(line) for line in rendered]
 
@@ -3089,7 +3103,7 @@ def _run(args: argparse.Namespace) -> int:
     # Report all accumulated alerts and exit non-zero so healthchecks.io fires
     if all_updates:
         if display:
-            print(file=sys.stderr)  # blank line separating the status board from the alerts
+            display.write()  # blank line separating the status board from the alerts
         print('\n'.join(sorted(all_updates)))
         return 1
 
