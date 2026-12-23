@@ -88,7 +88,8 @@ Keep them (and their comments) intact when refactoring.
   legacy one) for `TrackerChecker`, plus its `id`. If any of these is missing
   or invalid, the whole error state is unknown (`states` is `None`), never
   clean, and the names stay valid. IDs change when the daemon restarts, so
-  never store them.
+  never store them. Decode the reply with `surrogateescape`: a message can be
+  the tracker's own bytes, which needn't be UTF-8 and must not cost the names.
 - **Threading invariant:** checkers run in a `ThreadPoolExecutor`, and each
   failure-tracker counter name is owned by exactly one checker thread.
   `FailureTracker` holds a lock only so that `names()` can list one

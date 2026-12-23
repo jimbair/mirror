@@ -164,8 +164,9 @@ def _printable(text: str) -> str:
     """Backslash-escape every non-printable character (line breaks, tabs,
     ESC and the like). Alerts are one per line, and some of their text
     comes from remote trackers that could otherwise split a line or send
-    escape sequences to the terminal. Spaces and printable Unicode stay
-    as they are, so a torrent name remains recognizable."""
+    escape sequences to the terminal. Bytes that surrogateescape kept are
+    escaped too, because print() can't encode them. Spaces and printable
+    Unicode stay as they are, so a torrent name remains recognizable."""
     return ''.join(ch if ch.isprintable() else ch.encode('unicode_escape').decode('ascii')
                    for ch in text)
 
@@ -260,13 +261,20 @@ def _transmission_remote(*args: str, errors: str = 'strict') -> str:
 def _transmission_alert(error: Exception) -> str:
     """The alert for a failed Transmission call. Keeps the
     one-alert-per-line contract even if the CLI/RPC diagnosis contains
-    line breaks, and bounds diagnostic output from a bad reply."""
-    return f"ERROR:transmission: {' '.join(str(error).split())[:300]}"
+    line breaks, and bounds diagnostic output from a bad reply. _run()
+    prints it directly, so unlike a checker's it is escaped here."""
+    return f"ERROR:transmission: {_printable(' '.join(str(error).split()))[:300]}"
 
 
 def _load_transmission_inventory() -> TransmissionInventory:
     """Take one live inventory snapshot without writing any shared files."""
-    return _parse_transmission_inventory(_transmission_remote('--json', '--list'))
+    # The reply includes what trackers answered, which Transmission copies
+    # into its JSON unchecked (libtransmission/variant-json.cc, 4.1.5). If
+    # that had to be valid UTF-8, one Latin-1 character in a refusal would
+    # stop every checker for as long as the torrent showed it. Keep such
+    # bytes as surrogates: "replace" could make two different names equal.
+    return _parse_transmission_inventory(
+        _transmission_remote('--json', '--list', errors='surrogateescape'))
 
 
 class FailureTracker:

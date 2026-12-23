@@ -313,8 +313,41 @@ class TestTransmissionInventory(unittest.TestCase):
                 frozenset({'arch.iso'}), (nt.TorrentState('arch.iso', 0, '', 7),)))
         run.assert_called_once_with(
             [nt.TRANSMISSION_REMOTE, '--json', '--list'],
-            capture_output=True, text=True, encoding='utf-8', errors='strict',
+            capture_output=True, text=True, encoding='utf-8', errors='surrogateescape',
             timeout=nt.TRANSMISSION_TIMEOUT)
+
+    def test_tracker_text_in_another_encoding_leaves_the_list_usable(self):
+        """--list repeats what each tracker answered, and Transmission 4.1.5
+        writes that into its JSON without checking it. One Latin-1 character
+        must not cost the names, or no checker runs while it shows."""
+        for modern in (True, False):
+            for code in (1, 2):
+                with self.subTest(modern=modern, code=code):
+                    reply = json.dumps(self.reply([
+                        self.row('image é.iso', modern=modern, torrent_id=1),
+                        self.row('refused.iso', code, 'REASON', modern, 2),
+                    ], modern), ensure_ascii=False).encode().replace(b'REASON', b'refus\xe9')
+
+                    def run(command, **options):
+                        # What subprocess.run() does with the program's bytes.
+                        return subprocess.CompletedProcess(command, 0, stderr='', stdout=(
+                            reply.decode(options['encoding'], options['errors'])))
+
+                    with patch('subprocess.run', side_effect=run):
+                        inventory = nt._load_transmission_inventory()
+                    self.assertEqual(inventory, nt.TransmissionInventory(
+                        frozenset({'image é.iso', 'refused.iso'}),
+                        (nt.TorrentState('image é.iso', 0, '', 1),
+                         nt.TorrentState('refused.iso', code, 'refus\udce9', 2))))
+
+    def test_transmission_alert_is_one_printable_bounded_line(self):
+        """An RPC error can hold such a byte too, or anything else a daemon
+        or a proxy in front of it says. print() can't encode a surrogate."""
+        alert = nt._transmission_alert(ValueError('refus\udce9\r\nNEW:forged \x1b[2J' + 'x' * 400))
+        self.assertTrue(alert.startswith(
+            'ERROR:transmission: refus\\udce9 NEW:forged \\x1b[2Jxxx'), alert)
+        self.assertEqual(len(alert), len('ERROR:transmission: ') + 300)
+        alert.encode('utf-8')
 
     def test_nonzero_exit_is_rejected_even_if_stdout_is_a_valid_inventory(self):
         reply = json.dumps(self.reply([]))
@@ -4904,6 +4937,30 @@ class TestMain(unittest.TestCase):
         self.assertTrue(all(known is snapshots[0][0] and states is snapshots[0][1]
                             for known, states in snapshots))
         self.assertFalse((self.iso_dir / 'status.txt').exists())
+
+    def test_undecodable_tracker_text_neither_stops_the_run_nor_its_output(self):
+        """One tracker answering in Latin-1 used to cost every check. Now
+        only an RPC error does that, whatever bytes it has, and like any
+        alert it has to get through a stdout that only takes UTF-8."""
+        self.iso_dir.mkdir()
+        reply = b''
+
+        def run(command, **options):
+            return subprocess.CompletedProcess(command, 0, stderr='', stdout=(
+                reply.decode(options['encoding'], options['errors'])))
+
+        self.query.side_effect = run
+        for reply, expected in (
+                (b'{"jsonrpc": "2.0", "result": {"torrents": [{"id": 1, "name": "arch.iso", '
+                 b'"error": 2, "error_string": "refus\xe9"}]}}', (0, b'')),
+                (b'{"jsonrpc": "2.0", "error": {"message": "refus\xe9"}}',
+                 (1, b'ERROR:transmission: Transmission RPC error: refus\\udce9\n'))):
+            with self.subTest(reply=reply):
+                out = io.TextIOWrapper(io.BytesIO(), encoding='utf-8', write_through=True)
+                with patch('sys.stdout', out), \
+                     patch.object(nt.ArchChecker, 'check', lambda c: c.check_iso('arch.iso')):
+                    code = self._run_main(argv=['arch'])
+                self.assertEqual((code, out.buffer.getvalue()), expected)
 
     def test_refusal_keeps_alerting_through_a_transmission_restart(self):
         """End to end: the restart takes the error out of the list, but the
