@@ -296,7 +296,8 @@ they live:
   alert.
 - **Transfer/encoding quirks** in `Checker.fetch()`: raw-deflate mislabeled
   as `deflate`, garbage charsets, truncated gzip (`EOFError`), mid-response
-  drops (`http.client.HTTPException`). Each has a `test_fetch_*` case.
+  drops (`http.client.HTTPException`), unusable charsets and redirects
+  (`ValueError`). Each has a `test_fetch_*` case.
 - **Name matching** must stay whole-name (`_known_torrents` set
   membership); a substring check would hide a missing release (`-42` vs
   `-420`). Preserve spaces and HTML characters from JSON without stripping,

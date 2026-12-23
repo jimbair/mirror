@@ -685,9 +685,13 @@ class Checker(ABC):
         # gzip/deflate" body, LookupError from a garbage charset name in the
         # Content-Type header, and http.client.HTTPException (e.g.
         # IncompleteRead) from a connection that drops mid-response.
-        # StaleResponseError is raised above only for opted-in sources.
-        except (urllib.error.URLError, OSError, zlib.error, EOFError, FetchLimitError,
-                StaleResponseError, LookupError, http.client.HTTPException) as e:
+        # ValueError covers a charset that exists but can't be used
+        # ("undefined", from a JavaScript server's unset variable, raises
+        # UnicodeError) and a redirect to an unusable address, as well as
+        # FetchLimitError and StaleResponseError. The latter is raised above
+        # only for opted-in sources.
+        except (urllib.error.URLError, OSError, zlib.error, EOFError, ValueError,
+                LookupError, http.client.HTTPException) as e:
             self._page = ''
             self._record_failure(name, domain, self._describe_fetch_error(e))
             return False

@@ -1073,6 +1073,43 @@ class TestCheckerBase(unittest.TestCase):
         self.assertFalse(result)
         self.assertEqual(self.ftrack._counts.get('svc', 0), 1)
 
+    def test_fetch_counts_malformed_responses_as_failures(self):
+        """What raises ValueError is as much the server's fault as a
+        dropped connection. It used to end the whole checker, although the
+        Ubuntu one, say, has a cache for exactly this."""
+        page = b'x' * 400
+
+        def ok(content_type):
+            return (b'HTTP/1.1 200 OK\r\nContent-Length: 400\r\n'
+                    b'Content-Type: ' + content_type + b'\r\n\r\n' + page)
+
+        def moved(location):
+            return b'HTTP/1.1 302 Found\r\nLocation: ' + location + b'\r\n\r\n'
+
+        for run, response in enumerate((
+                ok(b'text/html; charset=undefined'),
+                ok(b'text/html; charset=idna'),
+                ok(b'text/html; charset="utf\x00-8"'),
+                moved(b'http://[/'),
+                moved(b'http://a..b/')), start=1):
+            with self.subTest(response=response[:80]):
+                c = self._checker()
+                c._page = 'previous response'
+                sock = MagicMock()
+                sock.makefile.return_value = io.BytesIO(response)
+
+                def connect(address, *args):
+                    # The real one starts with this, and a..b has no such form.
+                    address[0].encode('idna')
+                    return sock
+
+                with patch('socket.create_connection', side_effect=connect):
+                    self.assertFalse(c.fetch('http://example.com/x', 'svc'))
+                self.assertRegex(c._last_failure_reason, '^(Value|Unicode.*)Error: ')
+                self.assertEqual(c._page, '')
+                self.assertEqual(self.ftrack.count('svc'), run)
+                self.assertEqual(len(c.updates), int(run >= 3))
+
     def test_fetch_handles_dropped_connection(self):
         """A connection that drops mid-response raises
         http.client.HTTPException (e.g. IncompleteRead), also not an
