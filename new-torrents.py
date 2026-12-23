@@ -1844,7 +1844,9 @@ class UbuntuChecker(Checker):
                         std_end=cached.std_end | data.std_end,
                         esm_end=cached.esm_end | data.esm_end,
                         max_end=cached.max_end | data.max_end,
-                        lts_lines=cached.lts_lines | data.lts_lines)
+                        # As for the dates, the page decides for the lines
+                        # it still has. Older caches list interims as LTS.
+                        lts_lines=(cached.lts_lines - set(data.std_end)) | data.lts_lines)
             if data is not None:
                 # Side effect only: a later run whose fetch or parse
                 # fails falls back to this. Never blocks the verdict.
@@ -1947,7 +1949,10 @@ class UbuntuChecker(Checker):
                 if eol_ym is not None:
                     dated[kind].add(line)
                 if kind == 'LTS':
-                    lts_lines.add(line)
+                    # This table also has the current interim release, which
+                    # never gets ESM. Only LTS versions say so in their name.
+                    if re.search(r'\bLTS\b', cells[0], re.IGNORECASE):
+                        lts_lines.add(line)
                     if std_col is None or std_col >= len(cells):
                         return None
                     std_ym = self._sched_ym(cells[std_col])

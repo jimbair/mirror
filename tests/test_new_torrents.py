@@ -2362,6 +2362,35 @@ class TestUbuntuChecker(unittest.TestCase):
         self.assertIn('NEW:Ubuntu-26.04', updates)
         self.assertNotIn('NEW:Ubuntu-20.04.6', updates)
 
+    def test_esm_mode_drops_an_interim_listed_among_the_current_releases(self):
+        """The first table has every current release, so also the interim
+        one. Counting that as LTS would keep it waiting for an ESM end that
+        never comes. Caches saved before this was noticed do count it."""
+        nt.UbuntuChecker._EOL_MODE = 'esm'
+        self.addCleanup(setattr, nt.UbuntuChecker, '_EOL_MODE', 'hard')
+        page = ('<td>ubuntu-26.10-desktop-amd64.iso</td>\n'
+                '<td>ubuntu-26.04-desktop-amd64.iso</td>\n')
+        lts_row = '<tr><td>Ubuntu 26.04 LTS</td>'
+        schedule = UBUNTU_SCHEDULE_PAGE.replace(
+            lts_row, '<tr><td>Ubuntu 26.10</td><td>Stonking Stingray</td><td>Release notes</td>'
+                     '<td>Oct 15, 2026</td><td>Jul 2027</td><td>Jul 2027</td></tr>' + lts_row)
+        self.assertNotEqual(schedule, UBUNTU_SCHEDULE_PAGE)
+        for old_cache in (False, True):
+            for now, expected in (((2027, 7), {'NEW:Ubuntu-26.10', 'NEW:Ubuntu-26.04'}),
+                                  ((2027, 8), {'NEW:Ubuntu-26.04'})):
+                with self.subTest(old_cache=old_cache, now=now):
+                    self.eol_cache.unlink(missing_ok=True)
+                    if old_cache:
+                        c = make_checker(nt.UbuntuChecker, self.tmp)
+                        c._page = schedule
+                        data = c._parse_schedule()
+                        c._eol_cache_save(data._replace(lts_lines=data.lts_lines | {'26.10'}))
+                    self.assertEqual(self._run(page=page, schedule=schedule, now=now),
+                                     expected | {'MISSING:*buntu*.iso'})
+                    # 26.04 is LTS without having reached its ESM period.
+                    self.assertEqual(json.loads(self.eol_cache.read_text())['lts_lines'],
+                                     ['12.04', '16.04', '20.04', '26.04'])
+
     def test_esm_mode_drops_line_past_esm_end(self):
         """'esm' mode drops 16.04 (ESM ended Apr 2026 in the fixture) but
         keeps 20.04 (ESM to Apr 2030); the interim 24.10 never gets ESM
