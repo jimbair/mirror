@@ -1954,6 +1954,32 @@ class TestMintChecker(unittest.TestCase):
                 self.assertEqual(self._run(status=' '.join(local), pages=[
                     MINT_INDEX, MINT_VER, page]), {'MALFORMED:Linux-Mint-Supported'})
 
+    def test_second_support_table_is_malformed_and_keeps_the_cache(self):
+        """Only the first table used to be read. With the releases split
+        over two, those in the second alerted as EOL, and the shorter list
+        replaced the good cache."""
+        local = MINT_ISOS + ['linuxmint-21.3-cinnamon-64bit.iso',
+                             'linuxmint-21.3-mate-64bit.iso']
+        for name in local:
+            (self.tmp / name).write_bytes(b'x')
+        cache = self.tmp / 'mint-supported.json'
+        other = '<table><tr><th>Mirror</th><th>Country</th></tr></table>'
+        for tables, alerts in (
+                (mint_support_page('22.0', '21.3'), set()),
+                # Tables about something else don't matter.
+                (other + mint_support_page('22.0', '21.3') + other, set()),
+                (mint_support_page('22.0') + mint_support_page('21.3'),
+                 {'MALFORMED:Linux-Mint-Supported'}),
+                (mint_support_page('22.0', '21.3') + other + mint_support_page('20.3'),
+                 {'MALFORMED:Linux-Mint-Supported'}),
+                (mint_support_page(lmde=('7',)) + mint_support_page('22.0', '21.3'),
+                 {'MALFORMED:Linux-Mint-Supported'})):
+            with self.subTest(tables=tables):
+                self.assertEqual(self._run(status=' '.join(local), pages=[
+                    MINT_INDEX, MINT_VER, tables, MINT_VER_21_3]), alerts)
+                self.assertEqual(json.loads(cache.read_text()), {
+                    'supported': ['21.3', '22.0'], 'archive': ['21.3', '22.0']})
+
     def test_support_cache_survives_fetch_and_parse_failures(self):
         local = MINT_ISOS + ['linuxmint-20.3-cinnamon-64bit.iso']
         for name in local:

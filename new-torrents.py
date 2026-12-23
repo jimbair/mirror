@@ -1010,7 +1010,13 @@ class MintChecker(Checker):
         supported set into evidence that every older Mint release is EOL.
         Header and row validation also catch one row drifting while other
         rows still happen to match; whitespace/attribute ordering is noise.
+
+        All releases have always been in one table. If there are two, such
+        as one per major release, the first alone would make the releases
+        in the other EOL and replace the good cache. Which of them are
+        supported is for a person to see, so that is malformed as well.
         """
+        found: set[str] = set()
         for table in re.findall(r'<table\b[^>]*>(.*?)</table>', self._page,
                                 re.DOTALL | re.IGNORECASE):
             rows = re.findall(r'<tr\b[^>]*>(.*?)</tr>', table,
@@ -1022,9 +1028,8 @@ class MintChecker(Checker):
                                            re.DOTALL | re.IGNORECASE)]
             if headers != ['version', 'codename', 'edition', 'package base', 'status']:
                 continue
-            if len(re.findall(r'<tr\b', table, re.IGNORECASE)) != len(rows):
+            if found or len(re.findall(r'<tr\b', table, re.IGNORECASE)) != len(rows):
                 return None
-            found: set[str] = set()
             for row in rows[1:]:
                 cells = re.findall(r'<td\b([^>]*)>(.*?)</td>', row,
                                    re.DOTALL | re.IGNORECASE)
@@ -1043,11 +1048,12 @@ class MintChecker(Checker):
                         return None
                 elif re.fullmatch(r'\d+(?:\.\d+)*', text):
                     return None
-            # Publication and cache timing can leave the archive listing
-            # behind this page. Never discard explicit support evidence
-            # merely because that independent listing lacks a version.
-            return found or None
-        return None
+            if not found:
+                return None
+        # Publication and cache timing can leave the archive listing
+        # behind this page. Never discard explicit support evidence
+        # merely because that independent listing lacks a version.
+        return found or None
 
     def _support_cache_save(self, supported: set[str], archive: set[str]) -> None:
         payload = {'supported': sorted(supported, key=ver_key),
