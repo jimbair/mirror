@@ -5673,6 +5673,8 @@ class TestSelfUpdate(unittest.TestCase):
             ISO_DIR=self.root / 'missing-downloads'))
         self.enterContext(patch.object(nt, '_load_transmission_inventory',
             side_effect=AssertionError('self-update must not query Transmission')))
+        self.commit = '0123456789abcdef0123456789abcdef01234567'
+        self.enterContext(patch.object(nt, '_latest_commit', return_value=self.commit))
 
     def response(self, source=None, length=None):
         source = self.source if source is None else source
@@ -5701,7 +5703,8 @@ class TestSelfUpdate(unittest.TestCase):
                         patch('fcntl.flock') as flock, patch('shutil.which') as which:
                     self.assertEqual(self.run_update(flag), 0, self.stderr.getvalue())
                     self.assertEqual(reader.read(), self.original)
-                download.assert_called_once_with(nt.UPDATE_URL, timeout=30)
+                download.assert_called_once_with(
+                    nt.UPDATE_URL.format(commit=self.commit), timeout=30)
                 run.assert_not_called()
                 flock.assert_not_called()
                 which.assert_not_called()
@@ -5879,6 +5882,71 @@ class TestSelfUpdate(unittest.TestCase):
         self.assertIn('-u, --update', stdout.getvalue())
         download.assert_not_called()
         self.assert_unchanged()
+
+
+class TestUpdateCommit(unittest.TestCase):
+    """--update installs the latest commit on main, not the copy of the
+    branch that GitHub keeps serving for a few minutes after a push."""
+
+    COMMIT = 'a' * 39 + '1'
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.target = self.tmp / 'new-torrents.py'
+        self.installed = SCRIPT_PATH.read_bytes()
+        self.target.write_bytes(self.installed)
+        self.enterContext(patch.object(nt, '__file__', str(self.target)))
+
+    def _update(self, commit_reply, script=b''):
+        """Run --update against a GitHub that answers like this. Returns
+        its exit code and messages, and the URLs it asked for."""
+        requests = []
+
+        def urlopen(request, timeout):
+            self.assertEqual(timeout, 30)
+            if isinstance(request, str):
+                requests.append(request)
+                response = http_response(script)
+                response.headers['Content-Length'] = str(len(script))
+                return response
+            requests.append(request.full_url)
+            self.assertEqual(request.get_header('Accept'), 'application/vnd.github.sha')
+            if isinstance(commit_reply, Exception):
+                raise commit_reply
+            return io.BytesIO(commit_reply)
+
+        with patch('urllib.request.urlopen', side_effect=urlopen), \
+             patch('sys.stdout', io.StringIO()) as out, patch('sys.stderr', out):
+            return nt.main(['--update']), out.getvalue(), requests
+
+    def test_downloads_the_commit_main_is_at(self):
+        pushed = self.installed + b'# the latest fix\n'
+        code, output, requests = self._update(self.COMMIT.encode(), pushed)
+        self.assertEqual(code, 0, output)
+        url = f'https://raw.githubusercontent.com/jimbair/mirror/{self.COMMIT}/new-torrents.py'
+        self.assertEqual(requests, [
+            'https://api.github.com/repos/jimbair/mirror/commits/main', url])
+        self.assertIn(url, output)
+        self.assertEqual(self.target.read_bytes(), pushed)
+
+    def test_nothing_is_downloaded_without_knowing_the_commit(self):
+        limited = urllib.error.HTTPError(
+            nt.UPDATE_COMMIT_URL, 403, 'rate limit exceeded', {}, io.BytesIO(b''))
+        self.addCleanup(limited.close)
+        for reply, message in (
+                (limited, 'HTTP Error 403: rate limit exceeded'),
+                (urllib.error.URLError('no route'), 'no route'),
+                (b'', 'no commit ID'), (self.COMMIT[:-1].encode(), 'no commit ID'),
+                (self.COMMIT.encode() + b'0', 'no commit ID'), (b'\xff' * 40, 'no commit ID'),
+                (b'{"sha": "' + self.COMMIT.encode() + b'"}', 'no commit ID'),
+                (b'../../someone/else/' + b'a' * 21, 'no commit ID')):
+            with self.subTest(reply=reply):
+                code, output, requests = self._update(reply)
+                self.assertEqual((code, len(requests)), (1, 1))
+                self.assertIn('update failed: ', output)
+                self.assertIn(message, output)
+                self.assertEqual(self.target.read_bytes(), self.installed)
 
 
 class TestVerKey(unittest.TestCase):

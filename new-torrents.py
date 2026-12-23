@@ -99,7 +99,12 @@ UBUNTU_EOL_CACHE_FILE = Path.home() / '.config' / 'new-torrents' / 'ubuntu-eol.j
 MINT_SUPPORT_CACHE_FILE = Path.home() / '.config' / 'new-torrents' / 'mint-supported.json'
 
 # --update replaces only this script with the version on GitHub's main branch.
-UPDATE_URL = 'https://raw.githubusercontent.com/jimbair/mirror/main/new-torrents.py'
+# Asked for the branch, raw.githubusercontent.com can still serve the previous
+# version for five minutes after a push, which would make an outdated script
+# look up to date, or replace a newer one. So ask the API which commit main is
+# at, and download that commit's copy.
+UPDATE_COMMIT_URL = 'https://api.github.com/repos/jimbair/mirror/commits/main'
+UPDATE_URL = 'https://raw.githubusercontent.com/jimbair/mirror/{commit}/new-torrents.py'
 MAX_UPDATE_BYTES = 2 * 1024 * 1024
 
 
@@ -2907,14 +2912,28 @@ def _checkers_epilogue() -> str:
     return '\n'.join(lines)
 
 
+def _latest_commit() -> str:
+    """Return the ID of the latest commit on GitHub's main branch."""
+    request = urllib.request.Request(
+        # Makes the reply the bare ID instead of a JSON description.
+        UPDATE_COMMIT_URL, headers={'Accept': 'application/vnd.github.sha'})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        commit = response.read(100).decode('ascii', errors='replace')
+    # It becomes part of a URL. This also catches a reply that was cut off.
+    if not re.fullmatch(r'[0-9a-f]{40}', commit):
+        raise ValueError("GitHub's reply has no commit ID for main")
+    return commit
+
+
 def update_self() -> int:
     """Validate and atomically replace this script with GitHub's main copy."""
     temporary: Path | None = None
     try:
         target = Path(__file__).resolve(strict=True)
         mode = stat.S_IMODE(target.stat().st_mode)
-        print(f'new-torrents.py: downloading update from {UPDATE_URL}')
-        with urllib.request.urlopen(UPDATE_URL, timeout=30) as response:
+        url = UPDATE_URL.format(commit=_latest_commit())
+        print(f'new-torrents.py: downloading update from {url}')
+        with urllib.request.urlopen(url, timeout=30) as response:
             source = response.read(MAX_UPDATE_BYTES + 1)
             if len(source) > MAX_UPDATE_BYTES:
                 raise ValueError('download exceeds the 2 MiB size limit')
